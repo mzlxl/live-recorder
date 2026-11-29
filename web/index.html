@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=library-cleanup" />
+    <link rel="stylesheet" href="style.css?v=workspace-cleanup" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -57,6 +57,9 @@
             </button>
           </div>
           <div id="task-list"></div>
+          <button type="button" class="workspace-policy" data-open-policy aria-haspopup="dialog">
+            <i data-icon="clock"></i>自动清理
+          </button>
           <div class="system">
             <span class="dot"></span><span id="status-bar">正在连接设备…</span>
           </div>
@@ -94,7 +97,7 @@
             <h1>录音与文稿</h1>
             <div class="policy-entry">
               <span id="policy-summary" class="meta"></span>
-              <button type="button" id="policy-open"><i data-icon="clock"></i>自动清理</button>
+              <button type="button" id="policy-open" data-open-policy aria-haspopup="dialog"><i data-icon="clock"></i>自动清理</button>
             </div>
           </div>
         </header>
@@ -324,8 +327,8 @@
       </div>
     </dialog>
     <div class="toast" id="toast" role="status"></div>
-    <script src="controls.js?v=library-cleanup"></script>
-    <script src="library.js?v=library-cleanup"></script>
-    <script src="app.js?v=library-cleanup"></script>
+    <script src="controls.js?v=workspace-cleanup"></script>
+    <script src="library.js?v=workspace-cleanup"></script>
+    <script src="app.js?v=workspace-cleanup"></script>
   </body>
 </html>

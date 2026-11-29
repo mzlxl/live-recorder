@@ -269,6 +269,9 @@ nav a[aria-current="page"] {
   color: var(--muted);
   font-size: 12px;
 }
+.workspace-policy {
+  margin-top: 12px;
+}
 .dot {
   width: 7px;
   height: 7px;
@@ -647,7 +650,10 @@ nav a[aria-current="page"] {
   min-height: 32px;
   font-size: 13px;
 }
-#file-actions .danger {
+.record-delete-actions {
+  display: inline-flex;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-left: auto;
 }
 #reader-home {

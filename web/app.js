@@ -527,14 +527,21 @@ $("#task-form").onsubmit = async (event) => {
     button.disabled = false;
   }
 };
-function confirmAction(title, message, run, option = null) {
+function updateDeleteLabel() {
+  $("#confirm-submit").textContent = keepsText("#confirm-mode") ? "仅删除音频" : "删除音频和文稿";
+}
+$("#confirm-mode").onchange = updateDeleteLabel;
+function confirmAction(title, message, run, option = null, keep = false) {
   $("#confirm-title").textContent = title;
   $("#confirm-message").textContent = message;
   $("#confirm-submit").textContent = title;
   $("#delete-files").checked = false;
   $("#delete-files").closest("label").hidden = option !== "files";
   $("#confirm-mode").hidden = option !== "mode";
-  setMode("#confirm-mode", false);
+  if (option === "mode") {
+    setMode("#confirm-mode", keep);
+    updateDeleteLabel();
+  }
   pendingConfirm = () =>
     run(option === "mode" ? keepsText("#confirm-mode") : $("#delete-files").checked);
   $("#confirm-dialog").returnValue = "cancel";
@@ -566,6 +573,12 @@ function clearReader() {
   $("#reader-content").hidden = true;
 }
 function renderFileActions(r) {
+  let deletion = "";
+  if (r.status !== "recording") {
+    deletion = isTranscriptOnly(r)
+      ? action("delete-rec", "删除文稿", r.id, "danger")
+      : action("delete-audio", "仅删音频，保留文稿", r.id) + action("delete-rec", "删除录音", r.id, "danger");
+  }
   const links =
     (r.file_url
       ? '<a download href="' +
@@ -573,9 +586,7 @@ function renderFileActions(r) {
         '">下载音频</a>' +
         (desktopFiles ? action("open", "系统播放", r.id) + action("reveal", "定位文件", r.id) : "")
       : "") +
-    (r.status !== "recording"
-      ? action("delete-rec", isTranscriptOnly(r) ? "删除文稿" : "删除录音", r.id, "danger")
-      : "");
+    (deletion ? '<span class="record-delete-actions">' + deletion + "</span>" : "");
   updateHTML("#file-actions", links);
 }
 function openReader(r, inline = false) {
@@ -850,7 +861,7 @@ async function operate(name, id) {
       (files) => api("tasks/" + id + "?delete_files=" + files, "DELETE"),
       t.recording_count > 0 ? "files" : null,
     );
-  if (name === "delete-rec") {
+  if (name === "delete-rec" || name === "delete-audio") {
     const textOnly = isTranscriptOnly(reading);
     return confirmAction(
       textOnly ? "删除文稿" : "删除录音",
@@ -873,6 +884,7 @@ async function operate(name, id) {
         notify(keep ? "音频已删除，文稿已保留" : "记录已删除");
       },
       textOnly ? null : "mode",
+      name === "delete-audio",
     );
   }
   if (name === "stop")
@@ -911,7 +923,7 @@ document.addEventListener("click", async (event) => {
       ? "editor"
       : b.dataset.action === "read"
         ? "reader"
-        : ["delete-task", "delete-rec", "stop"].includes(b.dataset.action)
+        : ["delete-task", "delete-rec", "delete-audio", "stop"].includes(b.dataset.action)
           ? "confirm-dialog"
           : null;
   if (dialogId)

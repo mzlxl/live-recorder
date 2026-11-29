@@ -143,8 +143,10 @@ function initLibrary() {
       "mode",
     );
   };
-  $("#policy-open").onclick = async () => {
-    const opener = $("#policy-open");
+  for (const button of document.querySelectorAll("[data-open-policy]"))
+    button.onclick = openPolicy;
+  async function openPolicy(event) {
+    const opener = event.currentTarget;
     opener.disabled = true;
     try {
       const settings = await api("cleanup-policy");
@@ -166,7 +168,7 @@ function initLibrary() {
     } finally {
       opener.disabled = false;
     }
-  };
+  }
   $("#policy-enabled").onchange = (e) => {
     $("#policy-fields").disabled = !e.target.checked;
   };
