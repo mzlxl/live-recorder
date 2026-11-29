@@ -129,24 +129,42 @@ python run.py
 
 顶部「新建任务」左侧的「定时清理」可从工作台、录音库和总览打开，也可直接访问 [定时清理设置](http://127.0.0.1:8000/?settings=cleanup#recordings)。该设置保存全局策略，默认开启，每天北京时间 03:00 删除结束超过 30 天的录音与文稿。可更改保留天数、执行时分、删除内容或关闭任务。服务需要在执行时间运行；保存设置后从下一次计划时间生效。自动清理会跳过正在录制、排队转写、正在转写及已仅保留文稿的记录。选择保留文稿时，尚无完整文稿的录音也会跳过。最近一次执行结果可在设置中查看。
 
-### 小内存 Linux 部署
+### 小内存 Linux 的 Docker Compose 部署
 
-Docker 镜像包含 Chromium、ffmpeg 和 whisper.cpp 的 Python 绑定。小内存部署只需额外下载一次多语言 `small-q5_1` 模型。Linux shell 在项目根目录运行以下命令。
+服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 1.5 核、1152 MiB 内存，给同机服务留出资源。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
+
+在服务器执行：
 
 ```sh
+git clone https://github.com/mzlxl/live-recorder.git live-recorder-system
+cd live-recorder-system
 mkdir -p models
-curl -fL --retry 2 -o models/ggml-small-q5_1.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
-echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  models/ggml-small-q5_1.bin' | sha256sum -c -
-docker build -t live-recorder:local .
-docker run -d --name live-recorder --restart unless-stopped \
-  --cpus=2 --memory=2g --memory-swap=2g --shm-size=128m \
-  -p 127.0.0.1:8000:8000 -v recorder-data:/opt/recorder/storage \
-  -v "$PWD/models:/models:ro" live-recorder:local
+curl -fL --retry 2 -o models/ggml-small-q5_1.bin.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  models/ggml-small-q5_1.bin.part' | sha256sum -c - &&
+  mv models/ggml-small-q5_1.bin.part models/ggml-small-q5_1.bin
+docker compose up -d --build --wait
+docker compose ps
 ```
 
-国内网络构建时可按需传入 `--build-arg DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
+如果服务器无法下载模型，可从已下载的机器用 SCP 传入 `models/`，核对同一 SHA-256 后启动。国内需要构建镜像时，可为构建命令设置 `DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn` 和 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
-通过服务器本机的 8000 端口或 SSH 端口转发访问工作台。数据卷同时保存 SQLite 和录音。无桌面服务器使用页面内试听和下载。模型文件也可以在另一台机器上下载并校验后复制。
+服务默认绑定服务器的 `127.0.0.1:18080`。应用管理接口可操作录音、任务及文稿，远程访问请在客户端开 SSH 隧道，将 `tc` 换成实际的 SSH 主机名或别名。
+
+```sh
+ssh -N -L 18080:127.0.0.1:18080 tc
+```
+
+浏览器打开 [录制工作台](http://127.0.0.1:18080)。服务端如需换端口，可设置 `RECORDER_PUBLISHED_PORT` 并同步修改隧道的远端端口。可在仓库根目录的本地 `.env` 中保存端口、镜像源和资源设置。资源可通过 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 调整，最后一项是内存与交换空间的合计上限。
+
+从同一目录更新和查看日志：
+
+```sh
+git pull --ff-only
+docker compose up -d --build --wait
+docker compose logs --tail 100 recorder
+```
+
+SQLite、文稿和录音保存在 Compose 的 `recorder-data` 命名卷。保持同一 Compose 项目名可在更新和重建容器时继续使用原数据。备份时先停止录制并暂停服务，再备份整个卷。已有手动部署需要迁移时，将旧存储目录的内容复制至新卷后再启动。无桌面服务器可在页面内试听和下载。
 
 Linux 已有 Python 环境可安装 `pywhispercpp==1.5.1`，将 `RECORDER_WHISPER_CPP_MODEL` 设为量化模型的完整路径，直接运行 `python run.py`。macOS 和 Windows 使用本地 Whisper 命令。Linux 轻量模式在独立进程中转写，优先检查和录制直播，浏览器和识别模型轮流占用资源。转写用 CPU 双线程依次处理任务，每次解码约两分钟，在块尾的低能量处切分；每块的文稿及进度一起写入 SQLite，重启从已保存的位置继续。长时间连续直播的吞吐量取决于 CPU 和发言密度，应按实机处理耗时判断队列能否追上录制。
 

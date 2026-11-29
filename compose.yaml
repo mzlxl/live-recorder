@@ -1,0 +1,38 @@
+services:
+  recorder:
+    image: live-recorder:local
+    build:
+      context: .
+      args:
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-https://deb.debian.org}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    restart: unless-stopped
+    init: true
+    cpus: ${RECORDER_CPUS:-1.5}
+    mem_limit: ${RECORDER_MEMORY:-1152m}
+    memswap_limit: ${RECORDER_MEMORY_SWAP:-1536m}
+    shm_size: 128m
+    ports:
+      - "127.0.0.1:${RECORDER_PUBLISHED_PORT:-18080}:8000"
+    volumes:
+      - recorder-data:/opt/recorder/storage
+      - type: bind
+        source: ./models/ggml-small-q5_1.bin
+        target: /models/ggml-small-q5_1.bin
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/tasks', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  recorder-data:
