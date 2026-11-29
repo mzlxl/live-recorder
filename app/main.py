@@ -9,7 +9,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, PositiveInt, field_validator
 
 ALLOWED_INTERVALS = (5, 10, 15, 20, 30, 45, 60, 90, 120)
 
@@ -28,8 +28,8 @@ def validate_interval(value):
     return value
 
 import config
-from app import db, executor, fsutils, transcription
-from app.scheduler import scheduler, reload_jobs
+from app import cleanup, db, executor, fsutils, transcription
+from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
 from app.recorder.loopback import LoopbackCapture
@@ -39,6 +39,7 @@ from app.recorder.loopback import LoopbackCapture
 async def lifespan(app: FastAPI):
     db.init_db()
     reload_jobs()
+    reload_cleanup_job()
     scheduler.start()
     stopping, worker = transcription.start()
     try:
@@ -233,7 +234,10 @@ def api_stop(task_id: int):
 # ---------- 产物 ----------
 def with_file_info(rec):
     fp = rec.get("file_path")
-    exists = bool(fp and os.path.isfile(fp) and os.path.getsize(fp) > 0)
+    try:
+        exists = bool(fp and os.path.isfile(fp) and os.path.getsize(fp) > 0)
+    except FileNotFoundError:  # 同时进行的清理可能刚移除了文件
+        exists = False
     rec["file_exists"] = exists
     rec["file_url"] = "/recordings/" + quote(os.path.basename(fp)) if fp and exists else None
     return rec
@@ -281,20 +285,43 @@ def api_dashboard():
     return stats
 
 
+class DeleteRecordings(BaseModel):
+    ids: list[PositiveInt] = Field(min_length=1)
+    keep_transcript: bool = False
+
+
+class CleanupPolicy(BaseModel):
+    enabled: bool
+    retention_days: int = Field(strict=True, ge=1, le=36500)
+    run_at: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    keep_transcript: bool
+
+
+@app.get("/api/cleanup-policy")
+def api_cleanup_policy():
+    return cleanup.policy()
+
+
+@app.put("/api/cleanup-policy")
+def api_save_cleanup_policy(settings: CleanupPolicy):
+    cleanup.save_policy(**settings.model_dump())
+    reload_cleanup_job()
+    return cleanup.policy()
+
+
+@app.post("/api/recordings/bulk-delete")
+def api_bulk_delete(request: DeleteRecordings):
+    return cleanup.remove_many(request.ids, request.keep_transcript)
+
+
 @app.delete("/api/recordings/{rec_id}")
-def api_delete_recording(rec_id: int):
-    rec = db.get_recording(rec_id)
-    if not rec:
-        raise HTTPException(404, "产物不存在")
-    if rec["status"] == "recording":
-        raise HTTPException(409, "请先结束录制")
-    fp = rec.get("file_path")
-    if fp and os.path.exists(fp):
-        try:
-            os.remove(fp)
-        except OSError as exc:
-            raise HTTPException(409, "无法删除音频，请关闭占用文件的程序后重试") from exc
-    db.delete_recording(rec_id)
+def api_delete_recording(rec_id: int, keep_transcript: bool = False):
+    try:
+        cleanup.remove(rec_id, keep_transcript)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"ok": True}
 
 

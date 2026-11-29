@@ -149,6 +149,7 @@ function identity(iconName, title, sub) {
   );
 }
 function recordingLabel(r) {
+  if (isTranscriptOnly(r)) return "仅保留文稿";
   if (r.status === "completed") return transcriptStates[r.transcript_status || "unavailable"];
   return r.status === "failed" ? "录制失败" : "录制中";
 }
@@ -161,10 +162,15 @@ function recRow(r) {
       : "";
   return (
     '<article class="row">' +
+    markControl(r) +
     identity(
       "audio",
       r.task_name || "任务 #" + r.task_id,
-      [r.start_time, duration(r.duration), size(r.file_size)].join(" · "),
+      [
+        r.start_time,
+        duration(r.duration),
+        isTranscriptOnly(r) ? "音频已删除" : size(r.file_size),
+      ].join(" · "),
     ) +
     badge(recordingLabel(r), tone) +
     action("read", st === "completed" ? "查看文稿" : "录音详情", r.id) +
@@ -346,15 +352,13 @@ async function refresh() {
       );
     } else {
       records = data;
-      updateHTML(
-        "#recording-list",
-        records.map(recRow).join("") ||
-          empty("library", "暂无匹配的录音", "可检查筛选条件或前往录制任务。"),
-      );
+      renderLibrary();
     }
-    if (tab !== "tasks" && reading?.status === "recording") {
+    if (tab !== "tasks" && reading) {
       const latest = records.find((r) => r.id === reading.id);
-      if (latest && latest.status !== "recording") openReader(latest);
+      if (latest && (latest.status !== reading.status || latest.file_url !== reading.file_url))
+        openReader(latest);
+      else if (!latest && tab === "recordings" && $("#reader").open) $("#reader").close();
     }
     $("#load-error").hidden = true;
   } catch (e) {
@@ -365,6 +369,7 @@ async function refresh() {
   }
 }
 function navigate() {
+  resetBulk();
   const key = location.hash.slice(1);
   if ($("#reader").open) $("#reader").close();
   clearReader();
@@ -375,6 +380,7 @@ function navigate() {
       : link.removeAttribute("aria-current");
     $("#page-" + link.dataset.tab).hidden = link.dataset.tab !== tab;
   }
+  if (tab === "recordings") loadPolicySummary();
   document.title = titles[tab] + " · 声序";
   refresh();
 }
@@ -406,8 +412,15 @@ function setClock(field, value) {
   field.dataset.time = value;
   const parts = value.split(":");
   field.querySelectorAll(".choice").forEach((button, i) => {
-    setChoices(button, [["", i === 0 ? "时" : "分"], ...clockUnits[i]], parts[i] || "");
+    setChoices(
+      button,
+      field.hasAttribute("data-required")
+        ? clockUnits[i]
+        : [["", i === 0 ? "时" : "分"], ...clockUnits[i]],
+      parts[i] || "",
+    );
   });
+  field.querySelector(".clear-clock").hidden = field.hasAttribute("data-required");
   field.querySelector(".clear-clock").disabled = !value;
 }
 for (const field of document.querySelectorAll(".clock-field")) {
@@ -514,23 +527,27 @@ $("#task-form").onsubmit = async (event) => {
     button.disabled = false;
   }
 };
-function confirmAction(title, message, run, files = false) {
+function confirmAction(title, message, run, option = null) {
   $("#confirm-title").textContent = title;
   $("#confirm-message").textContent = message;
   $("#confirm-submit").textContent = title;
   $("#delete-files").checked = false;
-  $(".check").hidden = !files;
-  pendingConfirm = run;
+  $("#delete-files").closest("label").hidden = option !== "files";
+  $("#confirm-mode").hidden = option !== "mode";
+  setMode("#confirm-mode", false);
+  pendingConfirm = () =>
+    run(option === "mode" ? keepsText("#confirm-mode") : $("#delete-files").checked);
   $("#confirm-dialog").returnValue = "cancel";
   $("#confirm-dialog").showModal();
 }
 $("#confirm-dialog").onclose = async () => {
   if ($("#confirm-dialog").returnValue !== "confirm") return;
   try {
-    await pendingConfirm($("#delete-files").checked);
+    await pendingConfirm();
     await refresh();
   } catch (e) {
-    notify(e.message);
+    if ($("#reader").open) $("#transcript-status").textContent = e.message;
+    else notify(e.message);
   }
 };
 let sentenceButtons = [];
@@ -555,7 +572,10 @@ function renderFileActions(r) {
         esc(r.file_url) +
         '">下载音频</a>' +
         (desktopFiles ? action("open", "系统播放", r.id) + action("reveal", "定位文件", r.id) : "")
-      : "") + (r.status !== "recording" ? action("delete-rec", "删除录音", r.id, "danger") : "");
+      : "") +
+    (r.status !== "recording"
+      ? action("delete-rec", isTranscriptOnly(r) ? "删除文稿" : "删除录音", r.id, "danger")
+      : "");
   updateHTML("#file-actions", links);
 }
 function openReader(r, inline = false) {
@@ -579,7 +599,7 @@ function openReader(r, inline = false) {
     r.start_time,
     r.end_time ? "结束 " + r.end_time : "",
     duration(r.duration),
-    size(r.file_size),
+    isTranscriptOnly(r) ? "音频已删除 · 文稿已保留" : size(r.file_size),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -594,12 +614,13 @@ function openReader(r, inline = false) {
         : "正在读取转写状态…";
   $("#transcript-body").replaceChildren();
   if (!inline && !$("#reader").open) $("#reader").showModal();
-  if (r.status === "completed") loadTranscript();
+  if (r.status === "completed" || isTranscriptOnly(r)) loadTranscript();
 }
 let pendingTranscript = null;
 async function loadTranscript() {
   const rec = reading;
-  if (!rec || rec.status !== "completed" || pendingTranscript === rec) return;
+  if (!rec || (rec.status !== "completed" && !isTranscriptOnly(rec)) || pendingTranscript === rec)
+    return;
   pendingTranscript = rec;
   try {
     const data = await api("recordings/" + rec.id + "/transcript");
@@ -827,14 +848,33 @@ async function operate(name, id) {
       "删除任务",
       "将删除「" + t.name + "」及关联的录音记录和文稿。",
       (files) => api("tasks/" + id + "?delete_files=" + files, "DELETE"),
-      t.recording_count > 0,
+      t.recording_count > 0 ? "files" : null,
     );
-  if (name === "delete-rec")
-    return confirmAction("删除录音", "本地音频和转写文稿将一并删除。", async () => {
-      await api("recordings/" + id, "DELETE");
-      if ($("#reader").open) $("#reader").close();
-      clearReader();
-    });
+  if (name === "delete-rec") {
+    const textOnly = isTranscriptOnly(reading);
+    return confirmAction(
+      textOnly ? "删除文稿" : "删除录音",
+      textOnly ? "该文稿及其记录将被永久删除。" : "请选择删除内容。删除后无法撤销。",
+      async (keep) => {
+        const source = reading?.id === id ? audio.getAttribute("src") : null;
+        if (source) {
+          audio.pause();
+          audio.removeAttribute("src");
+          audio.load();
+        }
+        try {
+          await api("recordings/" + id + "?keep_transcript=" + keep, "DELETE");
+        } catch (e) {
+          if (source && reading?.id === id) audio.src = source;
+          throw e;
+        }
+        if ($("#reader").open) $("#reader").close();
+        clearReader();
+        notify(keep ? "音频已删除，文稿已保留" : "记录已删除");
+      },
+      textOnly ? null : "mode",
+    );
+  }
   if (name === "stop")
     return confirmAction("停止录制", "保存已录音频后，系统会自动开始转写。", () =>
       api("tasks/" + id + "/stop", "POST"),
@@ -926,7 +966,12 @@ document.addEventListener("keydown", (e) => {
     more.querySelector("summary").focus();
   }
 });
-$("#filter-task").onchange = refresh;
+$("#filter-task").onchange = () => {
+  resetBulk();
+  records = [];
+  renderLibrary();
+  refresh();
+};
 window.addEventListener("hashchange", () => {
   navigate();
   $("#main").focus();
@@ -937,6 +982,7 @@ $("#page-date").textContent = new Intl.DateTimeFormat("zh-CN", {
   day: "numeric",
   weekday: "long",
 }).format(new Date());
+initLibrary();
 navigate();
 status();
 setInterval(() => {

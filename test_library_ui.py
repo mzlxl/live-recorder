@@ -1,0 +1,129 @@
+"""验收单条、批量和清理设置。使用临时 SQLite 与音频文件，独立于用户录音库。"""
+
+import json
+import tempfile
+import wave
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+import config
+from app import db
+from test_e2e import PROFILE, isolated_service, pick
+
+
+def add_record(task, transcript=True):
+    rec_id = db.create_recording(task)
+    path = Path(config.STORAGE_DIR, f"{rec_id}.wav")
+    with wave.open(str(path), "wb") as output:
+        output.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))
+        output.writeframes(bytes(16000))
+    with db._conn() as conn:
+        conn.execute(
+            """UPDATE recordings SET file_path=?, file_size=?, status='completed', end_time=?
+                        WHERE id=?""",
+            (str(path), path.stat().st_size, db.now_str(), rec_id),
+        )
+        if transcript:
+            text = [[{"start": 0, "end": 1, "text": "这份文稿可以保留。"}]]
+            conn.execute(
+                "INSERT INTO transcripts(recording_id,status,paragraphs) VALUES(?,'completed',?)",
+                (rec_id, json.dumps(text, ensure_ascii=False)),
+            )
+    return rec_id, path
+
+
+def verify(page, url, engine):
+    task = db.create_task(engine, PROFILE)
+    one, first_file = add_record(task)
+    two, second_file = add_record(task)
+    three, third_file = add_record(task)
+    missing, fourth_file = add_record(task, False)
+    page.goto(url + "/#recordings")
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    expect(page.locator("#policy-summary")).to_contain_text("03:00")
+    page.locator("#policy-open").click()
+    expect(page.locator("#policy-enabled")).to_be_checked()
+    expect(page.locator("#retention-days")).to_have_value("30")
+    expect(page.locator("#policy-mode [value=all]")).to_be_checked()
+    page.locator("#retention-days").fill("0")
+    page.get_by_text("保存设置", exact=True).click()
+    expect(page.locator("#policy-error")).to_be_visible()
+    page.locator("#retention-days").fill("15")
+    pick(page, page.get_by_role("combobox", name="每日执行时间小时"), "23")
+    pick(page, page.get_by_role("combobox", name="每日执行时间分钟"), "59")
+    page.locator("#policy-mode [value=audio]").check()
+    page.get_by_text("保存设置", exact=True).click()
+    expect(page.locator("#policy-summary")).to_contain_text("23:59 · 保留 15 天")
+    page.locator("#policy-open").click()
+    expect(page.locator("#policy-mode [value=audio]")).to_be_checked()
+    page.locator("#retention-days").fill("21")
+    page.locator("#policy-enabled").uncheck()
+    page.get_by_text("保存设置", exact=True).click()
+    expect(page.locator("#policy-summary")).to_have_text("自动清理已关闭")
+    settings = page.request.get(url + "/api/cleanup-policy").json()
+    assert not settings["enabled"] and settings["retention_days"] == 21
+
+    def read(i):
+        page.locator(f'#recording-list [data-action=read][data-id="{i}"]').click()
+
+    read(one)
+    page.get_by_role("button", name="删除录音", exact=True).click()
+    expect(page.locator("#confirm-mode [value=all]")).to_be_checked()
+    page.locator("#confirm-mode [value=audio]").check()
+    page.locator("#confirm-submit").click()
+    expect(page.locator("#reader")).not_to_be_visible()
+    expect(page.locator("#recording-list")).to_contain_text("仅保留文稿")
+    assert not first_file.exists()
+    read(one)
+    expect(page.locator("#transcript-body")).to_contain_text("这份文稿可以保留。")
+    expect(page.locator("#audio-panel")).not_to_be_visible()
+    expect(page.locator("#sentence-view")).not_to_be_visible()
+    if engine == "chromium":
+        page.locator("#copy-text").click()
+        assert page.evaluate("navigator.clipboard.readText()") == "这份文稿可以保留。"
+    page.keyboard.press("Escape")
+    page.locator("#bulk-toggle").click()
+    page.locator("#bulk-all").check()
+    expect(page.locator("#bulk-count")).to_contain_text("4 条")
+    page.locator("#bulk-delete").click()
+    page.get_by_role("button", name="取消", exact=True).click()
+    assert second_file.exists() and third_file.exists() and fourth_file.exists()
+    pick(page, page.locator("#filter-task"), engine)
+    expect(page.locator("#bulk-bar")).not_to_be_visible()
+    page.locator("#bulk-toggle").click()
+    for i in (two, missing):
+        page.locator(f'[data-mark="{i}"]').check()
+    page.locator("#bulk-delete").click()
+    expect(page.locator("#confirm-mode [value=all]")).to_be_checked()
+    page.locator("#confirm-mode [value=audio]").check()
+    page.locator("#confirm-submit").click()
+    expect(page.locator("#bulk-report")).to_contain_text(f"#{missing}")
+    assert not second_file.exists() and fourth_file.exists()
+    expect(page.locator("#bulk-count")).to_contain_text("1 条")
+    page.locator("#bulk-all").check()
+    page.locator("#bulk-delete").click()
+    expect(page.locator("#confirm-mode [value=all]")).to_be_checked()
+    page.locator("#confirm-submit").click()
+    expect(page.locator("#recording-list")).to_contain_text("暂无匹配")
+    assert not third_file.exists() and not fourth_file.exists()
+    assert all(db.get_recording(i) is None for i in (one, two, three, missing))
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert not errors, errors
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        for name, width in (("chromium", 1440), ("webkit", 375), ("firefox", 320)):
+            with tempfile.TemporaryDirectory() as tmp, isolated_service(Path(tmp)) as url:
+                browser = getattr(pw, name).launch(
+                    **({"executable_path": config.BROWSER_EXECUTABLE} if name == "chromium" else {})
+                )
+                page = browser.new_page(
+                    viewport={"width": width, "height": 780},
+                    permissions=["clipboard-read", "clipboard-write"] if name == "chromium" else [],
+                )
+                verify(page, url, name)
+                browser.close()
+                print(f"PASS {name} {width}px 单删、批删、保留文稿、筛选、取消、跳过和清理设置", flush=True)

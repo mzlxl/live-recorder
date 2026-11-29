@@ -50,6 +50,16 @@ def init_db():
                 created_at TEXT DEFAULT (datetime('now','localtime')),
                 FOREIGN KEY(task_id) REFERENCES tasks(id)
             );
+            CREATE TABLE IF NOT EXISTS cleanup_policy (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                run_at TEXT NOT NULL DEFAULT '03:00',
+                retention_days INTEGER NOT NULL DEFAULT 30,
+                keep_transcript INTEGER NOT NULL DEFAULT 0,
+                last_run TEXT,
+                last_result TEXT
+            );
+            INSERT OR IGNORE INTO cleanup_policy(id) VALUES(1);
             CREATE TABLE IF NOT EXISTS transcripts (
                 recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
                 status TEXT NOT NULL DEFAULT 'queued',
@@ -196,7 +206,8 @@ def recover_transcripts():
 
 def request_transcript(rec_id):
     with _conn() as c:
-        c.execute("""INSERT INTO transcripts(recording_id) VALUES(?)
+        c.execute("""INSERT INTO transcripts(recording_id)
+                     SELECT id FROM recordings WHERE id=? AND status='completed'
                      ON CONFLICT(recording_id) DO UPDATE SET status='queued', error='', paragraphs=NULL, processed=0
                      WHERE status='failed'""", (rec_id,))
 
@@ -231,7 +242,7 @@ def dashboard_stats():
         task_total = c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         task_enabled = c.execute("SELECT COUNT(*) FROM tasks WHERE enabled=1").fetchone()[0]
         rec_total = c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0]
-        rec_completed = c.execute("SELECT COUNT(*) FROM recordings WHERE status='completed'").fetchone()[0]
+        rec_completed = c.execute("SELECT COUNT(*) FROM recordings WHERE status IN ('completed','transcript_only')").fetchone()[0]
         rec_failed = c.execute("SELECT COUNT(*) FROM recordings WHERE status='failed'").fetchone()[0]
         total_duration = c.execute("SELECT COALESCE(SUM(duration),0) FROM recordings").fetchone()[0]
         total_size = c.execute("SELECT COALESCE(SUM(file_size),0) FROM recordings").fetchone()[0]
