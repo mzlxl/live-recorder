@@ -50,8 +50,10 @@ def save_credentials(path, username, password):
 def setup(path):
     if not sys.stdin.isatty():
         raise ValueError("请在交互式终端设置管理员账号。")
-    if path.exists() and input("认证配置已存在。替换管理员账号或密码？[y/N] ").lower() != "y":
-        return
+    if path.exists():
+        answer = input("认证配置已存在。替换管理员账号或密码？[y/N] ").strip().lower()
+        if answer not in {"y", "yes"}:
+            raise ValueError("已取消设置，现有认证配置未修改。")
     username = input("管理员用户名 [admin]：").strip() or "admin"
     if len(username) > 64:
         raise ValueError("用户名最多 64 个字符。")
