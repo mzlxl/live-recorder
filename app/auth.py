@@ -57,9 +57,9 @@ def setup(path):
     username = input("管理员用户名 [admin]：").strip() or "admin"
     if len(username) > 64:
         raise ValueError("用户名最多 64 个字符。")
-    password = getpass.getpass("密码（至少 12 个字符）：")
-    if not 12 <= len(password) <= 256:
-        raise ValueError("密码须为 12–256 个字符。")
+    password = getpass.getpass("密码（至少 10 个字符）：")
+    if not 10 <= len(password) <= 256:
+        raise ValueError("密码须为 10–256 个字符。")
     if password != getpass.getpass("确认密码："):
         raise ValueError("两次输入的密码不一致。")
     save_credentials(path, username, password)
