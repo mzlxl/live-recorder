@@ -27,7 +27,33 @@ live-recorder-system/
 └── storage/             # 运行时数据（db + 音频产物）
 ```
 
-## 安装
+## 一键初始化（推荐）
+
+三端通用，幂等：已装的步骤自动跳过，跑完直接启动即可。
+
+```bash
+macOS / Linux:   ./install.sh            # 或 python3 install.py
+Windows:         install.bat             # 或 python install.py
+
+./install.sh --check        # 只体检，不改动
+./install.sh --no-drivers   # 跳过虚拟声卡步骤
+./install.sh --force        # 强制重装 playwright 浏览器
+```
+
+脚本自动完成的：创建 .venv → 装 pip 依赖 → 装 playwright chromium（Linux 补系统库）
+→ 装 ffmpeg → 虚拟声卡（mac: BlackHole / Linux: PulseAudio null-sink 包含持久化配置 /
+Windows: 检测 VB-Cable 并给出手动安装指引）→ 冒烟测试。
+
+跑完：
+
+```bash
+.venv/bin/python run.py         # Windows: .venv\Scripts\python.exe run.py
+# 打开 http://127.0.0.1:8000
+```
+
+仍需人工的一次性配置：macOS「多输出设备」、Windows VB-Cable 驱动安装。脚本会打印具体步骤。
+
+## 手动安装
 
 ```bash
 # 1. Python 3.10+，创建虚拟环境
