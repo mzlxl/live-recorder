@@ -212,7 +212,11 @@ function initKnowledge() {
       };
       const result = controller ? await askKnowledgeStream(base, body, controller.signal, (event) => {
         if (event.type === "routing") response.textContent = "正在判断是否需要检索知识库…";
-        if (event.type === "searching") response.textContent = "正在检索知识库…";
+        if (event.type === "searching") {
+          response.textContent = event.started_from
+            ? "正在检索录音时间 " + event.started_from + " 至 " + event.started_before + "…"
+            : "正在检索知识库…";
+        }
         if (event.type === "generating") {
           response.textContent = event.searched === false ? "正在直接回答…" : event.count
             ? "找到 " + event.count + " 段相关原文，正在生成回答…"
@@ -230,6 +234,8 @@ function initKnowledge() {
         knowledgeHistory = knowledgeHistory.slice(-4);
       }
       response.innerHTML =
+        (result.started_from ? '<p class="knowledge-message-status">从问题识别的录音时间：' +
+          esc(result.started_from) + ' 至 ' + esc(result.started_before) + '（不含结束时间）</p>' : '') +
         (result.answer ? '<p class="knowledge-answer">' + renderKnowledgeAnswer(result.answer, result.matches) + '</p>' : '') +
         (result.error ? '<p class="knowledge-message-status">' + esc(result.error) + '</p>' : '') +
         (result.matches.length ? '<details class="knowledge-evidence"' +

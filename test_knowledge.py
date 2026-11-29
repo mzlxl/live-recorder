@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -284,6 +285,44 @@ def verify(page, url):
     assert search(1, "修订正文")
     call("DELETE", f"recordings/{first}")
     assert all(item["recording_id"] != first for item in search(1, "修订正文"))
+
+    # 两个边界外与两个边界内的场次使用相同正文，验证先按录音时间缩小范围。
+    time_base = call("POST", "knowledge-bases", {"name": "时间验收"}, 201)["id"]
+    time_task = db.create_task("时间验收", PROFILE, knowledge_base_id=time_base)
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    expected = set()
+    records = [db.create_recording(time_task) for _ in range(4)]
+    with db._conn() as conn:
+        for rec, (day, clock, included) in zip(records, (
+            (yesterday, "17:59:59", False), (yesterday, "18:00:00", True),
+            (today, "05:59:59", True), (today, "06:00:00", False),
+        )):
+            conn.execute("UPDATE recordings SET status='completed',start_time=? WHERE id=?", (f"{day} {clock}", rec))
+            conn.execute("INSERT INTO knowledge_sources(recording_id,knowledge_base_id,version,status) "
+                         "VALUES(?,?,?,'completed')", (rec, time_base, "test"))
+            conn.execute("INSERT INTO knowledge_segments(recording_id,start,end,text) VALUES(?,?,?,?)",
+                         (rec, 12, 15, "讨论了去年行情，蓝莓阈值是37。"))
+            if included:
+                expected.add(rec)
+    route = f"knowledge-bases/{time_base}/ask"
+    result = call("POST", route, {"question": "昨晚的直播讲了什么？"})
+    assert {match["recording_id"] for match in result["matches"]} == expected
+    day_result = call("POST", route, {"question": "昨天主播讲了什么？"})
+    assert len(day_result["matches"]) == 2
+    topic = call("POST", route, {"question": "主播提到去年行情时怎么说？"})
+    assert len(topic["matches"]) == 4
+    assert knowledge.recording_window("主播引用了「昨晚直播」这句话")[0] == {}
+    intersection = call("POST", route, {"question": "昨晚直播讲了什么？", "date_from": str(today)})
+    assert len(intersection["matches"]) == 1
+    empty = call("POST", route, {"question": "昨晚直播讲了什么？", "date_from": str(today + timedelta(days=1))})
+    assert not empty["matches"] and "没有找到相关文稿" in empty["answer"]
+    page.reload()
+    expect(page.locator("#knowledge-base")).to_have_text("AI")
+    pick(page, page.locator("#knowledge-base"), "时间验收")
+    page.locator("#knowledge-question").fill("昨晚主播讲了什么？")
+    page.get_by_role("button", name="发送", exact=True).click()
+    expect(page.get_by_text("从问题识别的录音时间：", exact=False)).to_contain_text(f"{yesterday} 18:00:00")
 
 
 if __name__ == "__main__":

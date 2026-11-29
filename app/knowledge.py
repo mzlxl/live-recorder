@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from heapq import nlargest
 from pathlib import Path
@@ -385,12 +386,14 @@ def start():
     return stopping, worker
 
 
-def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_question=""):
+def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_question="",
+           started_from=None, started_before=None):
     query = transcription.simplified_text(query).strip()
     scope = " WHERE s.knowledge_base_id=?"
     params = [base_id]
     for value, condition in ((task_id, "r.task_id=?"), (date_from, "date(r.start_time)>=?"),
-                             (date_to, "date(r.start_time)<=?")):
+                             (date_to, "date(r.start_time)<=?"), (started_from, "r.start_time>=?"),
+                             (started_before, "r.start_time<?")):
         if value is not None:
             scope += " AND " + condition
             params.append(str(value) if condition.startswith("date") else value)
@@ -400,9 +403,18 @@ def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_
         JOIN recordings r ON r.id=p.recording_id JOIN tasks t ON t.id=r.task_id
     """
     with db._conn() as conn:
-        exact = [row[0] for row in conn.execute(
-            selected + scope + " AND instr(lower(p.text),lower(?))>0 "
-            "ORDER BY r.id DESC,p.start LIMIT 24", (*params, query))]
+        if query:
+            exact = [row[0] for row in conn.execute(
+                selected + scope + " AND instr(lower(p.text),lower(?))>0 "
+                "ORDER BY r.id DESC,p.start LIMIT 24", (*params, query))]
+        else:
+            exact = [row[0] for row in conn.execute("""
+                SELECT min(p.id) FROM knowledge_segments p
+                JOIN knowledge_sources s ON s.recording_id=p.recording_id
+                JOIN recordings r ON r.id=p.recording_id
+            """ + scope + """
+                GROUP BY p.recording_id ORDER BY r.start_time DESC, r.id DESC LIMIT ?
+            """, (*params, RESULT_LIMIT))]
         tokens = re.findall(r"[^\W_]+(?:[.%][0-9]+)?", query)[:16]
         grams = list(dict.fromkeys(
             token[i:i + 3] for token in tokens for i in range(len(token) - 2)
@@ -424,7 +436,7 @@ def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_
     vector_ids = []
     settings = model_settings()
     model = model_name("EMBEDDING", settings)
-    if model:
+    if model and query:
         version = embedding_version(model, settings)
         with db._conn() as conn:
             available = conn.execute("""
@@ -485,6 +497,26 @@ def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_
             """, (row["recording_id"], row["id"] - 1, row["id"] + 1)).fetchall()
             row["context"] = " ".join(piece["text"] for piece in adjacent)
     return chosen
+
+
+def recording_window(question):
+    unquoted = re.sub(r'「[^」]*」|“[^”]*”|"[^"]*"', lambda match: " " * len(match[0]), question)
+    match = re.search(r"(昨晚|昨天|今天)(?:的)?(?:直播|录音|主播)|(?:直播|录音|主播)(?:在)?(昨晚|昨天|今天)",
+                      unquoted)
+    if not match:
+        return {}, question
+    group = 1 if match.group(1) else 2
+    term = match.group(group)
+    today = datetime.now().date()
+    if term == "昨晚":
+        start = datetime.combine(today - timedelta(days=1), time(18))
+        end = datetime.combine(today, time(6))
+    else:
+        day = today - timedelta(days=1) if term == "昨天" else today
+        start = datetime.combine(day, time.min)
+        end = start + timedelta(days=1)
+    return {"started_from": start.isoformat(sep=" ", timespec="seconds"),
+            "started_before": end.isoformat(sep=" ", timespec="seconds")}, question[:match.start(group)] + question[match.end(group):]
 
 
 ANSWER_SYSTEM = (
@@ -548,7 +580,7 @@ def answer_context(base_id, question, previous_question, history, query, **filte
     rows = []
     if query is not None:
         rows = search(base_id, query, previous_question=previous_question if query == question else "", **filters)
-        if not rows and previous_question:
+        if not rows and previous_question and not filters.get("started_from"):
             rows = search(base_id, previous_question, **filters)
     recording_ids = list(dict.fromkeys(row["recording_id"] for row in rows))[:3]
     placeholders = ",".join("?" for _ in recording_ids)
@@ -561,9 +593,22 @@ def answer_context(base_id, question, previous_question, history, query, **filte
                 (base_id, *recording_ids))}
     evidence = [{"编号": index, "场次": row["task_name"], "日期": row["start_time"],
                  "录音": row["recording_id"], "原文": row["context"]} for index, row in enumerate(rows, 1)]
-    content = json.dumps({"上一个问题": previous_question, "对话历史": history or [], "问题": question,
-                          "证据": evidence, "场次纪要": summaries}, ensure_ascii=False)
-    return rows, content
+    content = {"上一个问题": previous_question, "对话历史": history or [], "问题": question,
+               "证据": evidence, "场次纪要": summaries}
+    if filters.get("started_from"):
+        content["录音开始时间范围"] = [filters["started_from"], filters["started_before"]]
+    return rows, json.dumps(content, ensure_ascii=False)
+
+
+def answer_query(question, previous_question, history, settings):
+    window, terms = recording_window(question)
+    if not window:
+        return retrieval_query(question, previous_question, history, settings), window
+    overview = re.fullmatch(
+        r"(?:请)?(?:(?:直播|录音|主播)(?:都|主要)?(?:讲|说|聊)了什么|(?:总结|概括|回顾)(?:一下)?(?:的)?(?:直播|录音)|直播|录音)[？?。！!\s]*",
+        terms.lstrip("的").strip(),
+    )
+    return ("" if overview else terms), window
 
 
 def answer_result(answer, rows, error):
@@ -573,8 +618,10 @@ def answer_result(answer, rows, error):
 
 def ask(base_id, question, previous_question="", history=None, **filters):
     settings = model_settings()
-    query = retrieval_query(question, previous_question, history, settings)
-    rows, content = answer_context(base_id, question, previous_question, history, query, **filters)
+    query, window = answer_query(question, previous_question, history, settings)
+    rows, content = answer_context(base_id, question, previous_question, history, query, **filters, **window)
+    if window and not rows:
+        return answer_result("指定录音时间范围内没有找到相关文稿。", rows, "")
     if not model_name("CHAT", settings):
         return answer_result("", rows, "尚未配置聊天模型，以下为原文搜索结果。")
     try:
@@ -586,13 +633,15 @@ def ask(base_id, question, previous_question="", history=None, **filters):
 def stream_answer(base_id, question, previous_question="", history=None, **filters):
     settings = model_settings()
     yield {"type": "routing"}
-    query = retrieval_query(question, previous_question, history, settings)
+    query, window = answer_query(question, previous_question, history, settings)
     if query is not None:
-        yield {"type": "searching"}
-    rows, content = answer_context(base_id, question, previous_question, history, query, **filters)
+        yield {"type": "searching", **window}
+    rows, content = answer_context(base_id, question, previous_question, history, query, **filters, **window)
     answer = []
     error = ""
-    if model_name("CHAT", settings):
+    if window and not rows:
+        answer.append("指定录音时间范围内没有找到相关文稿。")
+    elif model_name("CHAT", settings):
         yield {"type": "generating", "count": len(rows), "searched": query is not None}
         try:
             for part in chat_chunks(ANSWER_SYSTEM, content, settings):
@@ -602,4 +651,4 @@ def stream_answer(base_id, question, previous_question="", history=None, **filte
             error = str(exc)
     else:
         error = "尚未配置聊天模型，以下为原文搜索结果。"
-    yield {"type": "complete", **answer_result("".join(answer).strip(), rows, error)}
+    yield {"type": "complete", **answer_result("".join(answer).strip(), rows, error), **window}
