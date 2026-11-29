@@ -190,7 +190,7 @@ function initKnowledge() {
     entry.className = "knowledge-turn";
     entry.innerHTML = '<div class="knowledge-user-message">' + esc(question) + '</div>' +
       '<div class="knowledge-reply"><strong>' + (action === "ask" ? "知识助手" : "原文搜索") +
-      '</strong><div class="knowledge-response" role="status">正在检索资料…</div></div>';
+      '</strong><div class="knowledge-response" role="status">正在处理…</div></div>';
     $("#knowledge-welcome").hidden = true;
     $("#knowledge-results").append(entry);
     input.value = "";
@@ -211,9 +211,10 @@ function initKnowledge() {
         date_to: $("#knowledge-to").value || null,
       };
       const result = controller ? await askKnowledgeStream(base, body, controller.signal, (event) => {
+        if (event.type === "routing") response.textContent = "正在判断是否需要检索知识库…";
         if (event.type === "searching") response.textContent = "正在检索知识库…";
         if (event.type === "generating") {
-          response.textContent = event.count
+          response.textContent = event.searched === false ? "正在直接回答…" : event.count
             ? "找到 " + event.count + " 段相关原文，正在生成回答…"
             : "未找到相关原文，正在生成回答…";
         }

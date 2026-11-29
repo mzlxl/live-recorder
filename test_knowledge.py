@@ -20,6 +20,8 @@ from test_library_ui import add_record
 class ModelStub(BaseHTTPRequestHandler):
     fail_embedding = False
     fail_chat = False
+    fail_tools = False
+    tool_requests = 0
     stream_gate = threading.Event()
 
     def log_message(self, *_):
@@ -37,6 +39,17 @@ class ModelStub(BaseHTTPRequestHandler):
                 for index, text in enumerate(data["input"])
             ]}
         elif self.path == "/v1/chat/completions":
+            if data.get("tools"):
+                ModelStub.tool_requests += 1
+                if self.fail_tools:
+                    self.send_error(400)
+                    return
+                question = json.loads(data["messages"][-1]["content"])["问题"]
+                message = {"content": "DIRECT"} if question == "讲个笑话" else {"tool_calls": [
+                    {"function": {"name": "search_knowledge", "arguments": '{"query":"核对原始证据"}'}}
+                ]}
+                self.send_json({"choices": [{"message": message}]})
+                return
             if self.fail_chat:
                 self.send_error(429)
                 return
@@ -73,6 +86,9 @@ class ModelStub(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
+        self.send_json(result)
+
+    def send_json(self, result):
         raw = json.dumps(result).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -138,6 +154,7 @@ def verify(page, url):
     assert call("GET", "knowledge-model") == model
     empty_answer = call("POST", f"knowledge-bases/{other}/ask", {"question": "你好"})
     assert empty_answer["answer"] == "你好，可以继续提问。" and not empty_answer["matches"]
+    assert ModelStub.tool_requests == 0
     task_in = {"name": "语义测试", "anchor_home": PROFILE, "knowledge_base_id": 999}
     call("POST", "tasks", task_in, 422)
 
@@ -174,6 +191,30 @@ def verify(page, url):
     assert search(1, "如何降低幻觉")[0]["recording_id"] == first
     assert all(item["recording_id"] != second for item in search(1, "分层买入"))
     assert not search(1, "选品", date_from="2099-01-01")
+    with patch.object(knowledge, "search", wraps=knowledge.search) as lookup:
+        call("POST", "knowledge-bases/1/ask", {"question": "哈喽！"})
+        lookup.assert_not_called()
+        call("POST", "knowledge-bases/1/ask", {"question": "讲个笑话"})
+        lookup.assert_not_called()
+        before = ModelStub.tool_requests
+        call("POST", "knowledge-bases/1/ask", {"question": "这场直播说了什么"})
+        assert ModelStub.tool_requests == before
+        routed = call("POST", "knowledge-bases/1/ask", {"question": "那个限制呢？", "task_id": task})
+        assert routed["matches"][0]["recording_id"] == first
+        lookup.assert_called_with(1, "核对原始证据", previous_question="", task_id=task, date_from=None, date_to=None)
+        ModelStub.fail_tools = True
+        try:
+            assert call("POST", "knowledge-bases/1/ask", {"question": "选品"})["matches"]
+            lookup.assert_called_with(1, "选品", previous_question="", task_id=None, date_from=None, date_to=None)
+        finally:
+            ModelStub.fail_tools = False
+        config_data["tool_calling"] = False
+        settings_file.write_text(json.dumps(config_data), encoding="utf-8")
+        before = ModelStub.tool_requests
+        assert call("POST", "knowledge-bases/1/ask", {"question": "选品"})["matches"]
+        assert ModelStub.tool_requests == before
+        config_data.pop("tool_calling")
+        settings_file.write_text(json.dumps(config_data), encoding="utf-8")
     call("POST", "knowledge-bases/1/search", {"question": "   "}, 422)
     call("POST", "knowledge-bases/1/search",
          {"question": "选品", "date_from": "2099-01-01", "date_to": "2000-01-01"}, 422)
