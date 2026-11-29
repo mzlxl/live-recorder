@@ -1,6 +1,7 @@
 let knowledgeHistory = [];
 let knowledgeVersion = 0;
 let pendingKnowledgeTurn = null;
+let knowledgeStream = null;
 
 function fillKnowledgeSelect(select, items, placeholder, value) {
   setChoices(select, [["", placeholder], ...items.map((item) => [item.id, item.name])], value);
@@ -81,6 +82,8 @@ function showKnowledgeModelStatus(model) {
 }
 
 function resetKnowledgeConversation() {
+  knowledgeStream?.abort();
+  knowledgeStream = null;
   knowledgeHistory = [];
   pendingKnowledgeTurn = null;
   $("#knowledge-question").value = "";
@@ -101,6 +104,41 @@ function renderKnowledgeAnswer(answer, matches) {
 function scrollKnowledgeChat() {
   const area = $("#knowledge-chat-scroll");
   area.scrollTop = area.scrollHeight;
+}
+
+async function askKnowledgeStream(base, body, signal, onEvent) {
+  const reply = await fetch("/api/knowledge-bases/" + base + "/ask/stream", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body), signal,
+  });
+  if (reply.status === 401) {
+    location.replace("/login");
+    throw new Error("请先登录");
+  }
+  if (!reply.ok) {
+    const { detail } = await reply.json();
+    throw new Error(Array.isArray(detail) ? detail.map((item) => item.msg).join(" · ") : detail || "无法发送消息");
+  }
+  const reader = reply.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type === "complete") return event;
+        onEvent(event);
+      }
+      if (done) throw new Error("回答连接提前结束，请重试。");
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }
 
 function initKnowledge() {
@@ -160,14 +198,31 @@ function initKnowledge() {
     const response = entry.querySelector(".knowledge-response");
     pendingKnowledgeTurn = entry;
     updateKnowledgeScope();
+    const controller = action === "ask" ? new AbortController() : null;
+    const streamed = document.createElement("p");
+    streamed.className = "knowledge-answer";
+    if (controller) knowledgeStream = controller;
     try {
-      const result = await api("knowledge-bases/" + base + "/" + action, "POST", {
+      const body = {
         question,
         history: action === "ask" ? knowledgeHistory.slice(-4) : [],
         task_id: Number($("#knowledge-task").value) || null,
         date_from: $("#knowledge-from").value || null,
         date_to: $("#knowledge-to").value || null,
-      });
+      };
+      const result = controller ? await askKnowledgeStream(base, body, controller.signal, (event) => {
+        if (event.type === "searching") response.textContent = "正在检索知识库…";
+        if (event.type === "generating") {
+          response.textContent = event.count
+            ? "找到 " + event.count + " 段相关原文，正在生成回答…"
+            : "未找到相关原文，正在生成回答…";
+        }
+        if (event.type === "delta") {
+          if (!streamed.isConnected) response.replaceChildren(streamed);
+          streamed.append(document.createTextNode(event.text));
+          scrollKnowledgeChat();
+        }
+      }) : await api("knowledge-bases/" + base + "/search", "POST", body);
       if (!entry.isConnected) return;
       if (action === "ask" && result.answer && !result.error) {
         knowledgeHistory.push({ question, answer: [...result.answer].slice(0, 2000).join("") });
@@ -182,10 +237,17 @@ function initKnowledge() {
             '<li>' + referenceButton(match.recording_id, match.start,
               [match.task_name, match.start_time, duration(match.start)].filter(Boolean).join(" · ")) +
             '<p>' + esc(match.text) + '</p></li>').join("") + '</ol></details>' :
-          (result.answer ? '' : '<p>当前知识库没有找到相关原文。</p>'));
+          (result.answer || result.error ? '' : '<p>当前知识库没有找到相关原文。</p>'));
     } catch (e) {
-      response.textContent = e.message;
+      if (!controller?.signal.aborted) {
+        const message = document.createElement("p");
+        message.className = "knowledge-message-status";
+        message.textContent = e.message;
+        if (streamed.isConnected) response.append(message);
+        else response.replaceChildren(message);
+      }
     } finally {
+      if (knowledgeStream === controller) knowledgeStream = null;
       if (pendingKnowledgeTurn === entry) {
         pendingKnowledgeTurn = null;
         updateKnowledgeScope();

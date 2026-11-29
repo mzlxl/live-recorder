@@ -14,7 +14,7 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt, field_validator
 
@@ -456,6 +456,19 @@ def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
     previous = body.history[-1].question if body.history else body.previous_question
     return knowledge.ask(base_id, body.question, previous.strip(),
                          [turn.model_dump() for turn in body.history], **body.filters())
+
+
+@app.post("/api/knowledge-bases/{base_id}/ask/stream")
+def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
+    require_knowledge_base(base_id)
+    previous = body.history[-1].question if body.history else body.previous_question
+    events = knowledge.stream_answer(base_id, body.question, previous.strip(),
+                                     [turn.model_dump() for turn in body.history], **body.filters())
+    return StreamingResponse(
+        (json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+        media_type="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/recordings/{rec_id}/transcript")

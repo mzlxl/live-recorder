@@ -20,6 +20,7 @@ from test_library_ui import add_record
 class ModelStub(BaseHTTPRequestHandler):
     fail_embedding = False
     fail_chat = False
+    stream_gate = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -49,6 +50,25 @@ class ModelStub(BaseHTTPRequestHandler):
                 text = "先核对来源。[1]" if payload["证据"] else "你好，可以继续提问。"
                 if payload["对话历史"]:
                     text = "接着刚才的话题。[1]"
+            if data.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                def send(delta):
+                    event = {"choices": [{"delta": delta}]}
+                    self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
+                    self.wfile.flush()
+
+                question = payload["问题"]
+                send({"reasoning_content": "不应出现在页面"})
+                send({"content": text[:3]})
+                if question == "中断验收":
+                    return
+                if question in {"如何降低幻觉", "取消验收"}:
+                    assert self.stream_gate.wait(10)
+                send({"content": text[3:]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             result = {"choices": [{"message": {"content": text}}]}
         else:
             self.send_error(404)
@@ -185,6 +205,9 @@ def verify(page, url):
     expect(page.get_by_role("listbox")).not_to_be_visible()
     page.locator("#knowledge-question").fill("如何降低幻觉")
     page.get_by_role("button", name="发送", exact=True).click()
+    expect(page.locator(".knowledge-answer").first).to_have_text("先核对")
+    assert not page.get_by_text("不应出现在页面").count()
+    ModelStub.stream_gate.set()
     expect(page.locator(".knowledge-answer").first).to_have_text("先核对来源。[1]")
     page.locator("#knowledge-question").fill("举个例子")
     page.locator("#knowledge-question").press("Enter")
@@ -195,6 +218,19 @@ def verify(page, url):
     assert page.locator("#player").evaluate("(audio) => audio.duration === 1")
     page.locator("#player").evaluate("(audio) => audio.play()")
     page.wait_for_function("() => document.querySelector('#player').currentTime > 0.25")
+    page.keyboard.press("Escape")
+    page.locator("#knowledge-question").fill("中断验收")
+    page.locator("#knowledge-question").press("Enter")
+    expect(page.locator(".knowledge-message-status").last).to_contain_text("未返回完整回答")
+    ModelStub.stream_gate.clear()
+    try:
+        page.locator("#knowledge-question").fill("取消验收")
+        page.locator("#knowledge-question").press("Enter")
+        expect(page.locator(".knowledge-answer").last).to_have_text("接着刚")
+        page.get_by_role("button", name="新会话").click()
+        expect(page.locator("#knowledge-results")).to_be_empty()
+    finally:
+        ModelStub.stream_gate.set()
 
     publish_text(first, "修订正文内容。")
     wait_for_source(call, 1, first, lambda item: bool(item["summary"]))
