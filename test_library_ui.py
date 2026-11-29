@@ -20,15 +20,16 @@ def add_record(task, transcript=True):
         output.writeframes(bytes(16000))
     with db._conn() as conn:
         conn.execute(
-            """UPDATE recordings SET file_path=?, file_size=?, status='completed', end_time=?
+            """UPDATE recordings SET file_path=?, file_size=?, status='completed', end_time=?, duration=1
                         WHERE id=?""",
             (str(path), path.stat().st_size, db.now_str(), rec_id),
         )
         if transcript:
-            text = [[{"start": 0, "end": 1, "text": "这份文稿可以保留。"}]]
+            text = json.dumps([[{"start": 0, "end": 1, "text": "这份文稿可以保留。"}]], ensure_ascii=False)
             conn.execute(
-                "INSERT INTO transcripts(recording_id,status,paragraphs) VALUES(?,'completed',?)",
-                (rec_id, json.dumps(text, ensure_ascii=False)),
+                """INSERT INTO transcripts(recording_id,status,paragraphs,transcript_chars,transcript_size)
+                   VALUES(?,'completed',?,?,?)""",
+                (rec_id, text, 9, len(text.encode("utf-8"))),
             )
     return rec_id, path
 
@@ -72,6 +73,11 @@ def verify(page, url, engine):
     missing, fourth_file = add_record(task, False)
     audio = page.request.get(url + f"/recordings/{first_file.name}", headers={"Range": "bytes=0-43"})
     assert audio.status == 206 and audio.body().startswith(b"RIFF")
+    audio_size = first_file.stat().st_size
+    stats = page.request.get(url + "/api/dashboard").json()
+    assert stats["lifetime_duration"] == 4 and stats["remaining_audio_size"] == 4 * audio_size
+    assert stats["transcript_chars"] == 27
+    assert stats["remaining_storage_size"] == stats["remaining_audio_size"] + stats["transcript_size"]
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.goto(url + "/?settings=cleanup#recordings")
@@ -82,6 +88,10 @@ def verify(page, url, engine):
     for tab in ("dashboard", "recordings", "tasks"):
         page.locator(f"[data-tab={tab}]").click()
         expect(top_cleanup).to_be_in_viewport(ratio=1)
+        if tab == "dashboard":
+            expect(page.locator("#stat-cards")).to_contain_text("累计录制时长")
+            expect(page.locator("#stat-cards")).to_contain_text("剩余录音文件占用")
+            expect(page.locator("#stat-cards")).to_contain_text("27 字")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         top_cleanup.click()
         expect(policy).to_be_visible()
@@ -127,6 +137,7 @@ def verify(page, url, engine):
     expect(page.locator("#confirm-mode [value=audio]")).to_be_checked()
     page.locator("#confirm-submit").click()
     expect(workspace.locator("#record-meta")).to_contain_text("音频已删除")
+    expect(workspace.locator("#record-meta")).to_contain_text("9 字")
     expect(workspace.locator("#transcript-body")).to_contain_text("这份文稿可以保留。")
     assert not kept_path.exists() and db.get_transcript(kept)["status"] == "completed"
     workspace.get_by_role("button", name="删除文稿", exact=True).click()
@@ -187,6 +198,9 @@ def verify(page, url, engine):
     expect(page.locator("#recording-list")).to_contain_text("暂无匹配")
     assert not third_file.exists() and not fourth_file.exists()
     assert all(db.get_recording(i) is None for i in (one, two, three, missing))
+    stats = page.request.get(url + "/api/dashboard").json()
+    assert (stats["lifetime_count"], stats["lifetime_duration"], stats["lifetime_audio_size"]) == (5, 5, 5 * audio_size)
+    assert (stats["remaining_audio_size"], stats["transcript_chars"], stats["transcript_size"]) == (0, 0, 0)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
 

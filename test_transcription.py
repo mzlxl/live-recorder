@@ -61,6 +61,26 @@ class TranscriptTests(unittest.TestCase):
         db.set_transcript_result(self.rec, "completed", "[]")
         self.assertEqual(db.get_transcript(self.rec)["paragraphs"], "[]")
 
+    def test_metrics_migration_checkpoint_and_retry(self):
+        saved = json.dumps([[{"start": 0, "end": 1, "text": "中文 A。"}]], ensure_ascii=False)
+        db.finish_recording(self.rec, "sample.m4a", 10, 40)
+        with db._conn() as c:
+            c.execute("DROP TABLE transcripts")
+            c.execute("""CREATE TABLE transcripts (
+                         recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
+                         status TEXT, paragraphs TEXT, error TEXT)""")
+            c.execute("INSERT INTO transcripts VALUES(?,'running',?,'')", (self.rec, saved))
+        db.init_db()
+        db.init_db()
+        record, = db.list_recordings()
+        self.assertEqual((record["transcript_chars"], record["transcript_size"]), (4, len(saved.encode("utf-8"))))
+        self.assertTrue(db.checkpoint(self.rec, 1, "[]"))
+        db.set_transcript_result(self.rec, "failed", error="测试失败")
+        self.assertEqual(db.dashboard_stats()["transcript_size"], 2)
+        db.request_transcript(self.rec)
+        stats = db.dashboard_stats()
+        self.assertEqual((stats["transcript_chars"], stats["transcript_size"]), (0, 0))
+
     def test_simplified_new_and_historical_transcripts(self):
         from app.main import api_transcript
 

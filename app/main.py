@@ -374,6 +374,18 @@ def api_request_transcript(rec_id: int):
 @app.get("/api/dashboard")
 def api_dashboard():
     stats = db.dashboard_stats()
+    audio_size = 0
+    with os.scandir(config.STORAGE_DIR) as files:
+        for entry in files:
+            if not entry.name.lower().endswith((".m4a", ".wav")):
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    audio_size += entry.stat(follow_symlinks=False).st_size
+            except FileNotFoundError:
+                continue  # 清理可能与总览刷新同时发生
+    stats["remaining_audio_size"] = audio_size
+    stats["remaining_storage_size"] = audio_size + stats["transcript_size"]
     running = [db.get_task(tid) for tid in executor._running]
     running = [t for t in running if t]
     for t in running:

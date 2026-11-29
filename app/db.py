@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """SQLite 数据层：任务表 + 产物表"""
+import json
 import sqlite3
 import os
 from datetime import datetime
@@ -65,10 +66,34 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'queued',
                 paragraphs TEXT,
                 processed REAL NOT NULL DEFAULT 0,
+                transcript_chars INTEGER NOT NULL DEFAULT 0,
+                transcript_size INTEGER NOT NULL DEFAULT 0,
                 error TEXT DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS removed_recording_totals (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                count INTEGER NOT NULL DEFAULT 0,
+                duration INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO removed_recording_totals(id) VALUES(1);
+            CREATE TRIGGER IF NOT EXISTS accumulate_removed_recording
+            AFTER DELETE ON recordings
+            WHEN OLD.status != 'recording'
+            BEGIN
+                UPDATE removed_recording_totals
+                SET count=count+1, duration=duration+COALESCE(OLD.duration,0),
+                    file_size=file_size+COALESCE(OLD.file_size,0) WHERE id=1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS accumulate_removed_audio
+            AFTER UPDATE OF file_size ON recordings
+            WHEN NEW.status='transcript_only' AND OLD.file_size > 0 AND NEW.file_size=0
+            BEGIN
+                UPDATE removed_recording_totals SET file_size=file_size+OLD.file_size WHERE id=1;
+            END;
             """
         )
+        c.execute("BEGIN IMMEDIATE")
         # 迁移：旧表补 scan_start/scan_end/interval_minutes 列
         cols = [r[1] for r in c.execute("PRAGMA table_info(tasks)").fetchall()]
         if "scan_start" not in cols:
@@ -78,8 +103,17 @@ def init_db():
         if "interval_minutes" not in cols:
             c.execute("ALTER TABLE tasks ADD COLUMN interval_minutes INTEGER")
 
-        if "processed" not in {r[1] for r in c.execute("PRAGMA table_info(transcripts)")}:
+        transcript_cols = {r[1] for r in c.execute("PRAGMA table_info(transcripts)")}
+        if "processed" not in transcript_cols:
             c.execute("ALTER TABLE transcripts ADD COLUMN processed REAL NOT NULL DEFAULT 0")
+        if "transcript_chars" not in transcript_cols:
+            c.execute("ALTER TABLE transcripts ADD COLUMN transcript_chars INTEGER NOT NULL DEFAULT 0")
+            c.execute("ALTER TABLE transcripts ADD COLUMN transcript_size INTEGER NOT NULL DEFAULT 0")
+            c.executemany(
+                "UPDATE transcripts SET transcript_chars=?, transcript_size=? WHERE recording_id=?",
+                ((*transcript_metrics(row["paragraphs"]), row["recording_id"])
+                 for row in c.execute("SELECT recording_id, paragraphs FROM transcripts WHERE paragraphs IS NOT NULL")),
+            )
 
 
 def now_str():
@@ -139,7 +173,9 @@ def delete_task(task_id):
 
 # ---------- 产物 CRUD ----------
 def list_recordings(task_id=None, limit=None):
-    query = """SELECT r.*, t.name AS task_name, x.status AS transcript_status
+    query = """SELECT r.*, t.name AS task_name, x.status AS transcript_status,
+                      COALESCE(x.transcript_chars,0) AS transcript_chars,
+                      COALESCE(x.transcript_size,0) AS transcript_size
                FROM recordings r LEFT JOIN tasks t ON t.id=r.task_id
                LEFT JOIN transcripts x ON x.recording_id=r.id"""
     with _conn() as c:
@@ -184,17 +220,28 @@ def claim_transcript():
             return dict(row)
 
 
+def transcript_metrics(paragraphs):
+    if not paragraphs:
+        return 0, 0
+    chars = sum(not char.isspace() for group in json.loads(paragraphs)
+                for sentence in group for char in sentence["text"])
+    return chars, len(paragraphs.encode("utf-8"))
+
+
 def checkpoint(rec_id, processed, paragraphs):
     with _conn() as c:
-        return c.execute("""UPDATE transcripts SET processed=?, paragraphs=?
+        return c.execute("""UPDATE transcripts SET processed=?, paragraphs=?,
+                                transcript_chars=?, transcript_size=?
                             WHERE recording_id=? AND status='running'""",
-                         (processed, paragraphs, rec_id)).rowcount == 1
+                         (processed, paragraphs, *transcript_metrics(paragraphs), rec_id)).rowcount == 1
 
 
 def set_transcript_result(rec_id, status, paragraphs=None, error=""):
+    chars, size = (None, None) if paragraphs is None else transcript_metrics(paragraphs)
     with _conn() as c:
-        c.execute("""UPDATE transcripts SET status=?, paragraphs=COALESCE(?,paragraphs), error=?
-                     WHERE recording_id=? AND status='running'""", (status, paragraphs, error, rec_id))
+        c.execute("""UPDATE transcripts SET status=?, paragraphs=COALESCE(?,paragraphs), error=?,
+                            transcript_chars=COALESCE(?,transcript_chars), transcript_size=COALESCE(?,transcript_size)
+                     WHERE recording_id=? AND status='running'""", (status, paragraphs, error, chars, size, rec_id))
 
 
 def recover_transcripts():
@@ -208,15 +255,18 @@ def request_transcript(rec_id):
     with _conn() as c:
         c.execute("""INSERT INTO transcripts(recording_id)
                      SELECT id FROM recordings WHERE id=? AND status='completed'
-                     ON CONFLICT(recording_id) DO UPDATE SET status='queued', error='', paragraphs=NULL, processed=0
+                     ON CONFLICT(recording_id) DO UPDATE SET status='queued', error='', paragraphs=NULL, processed=0,
+                                                            transcript_chars=0, transcript_size=0
                      WHERE status='failed'""", (rec_id,))
 
 
 def get_transcript(rec_id):
     with _conn() as c:
-        row = c.execute("SELECT status, paragraphs, processed, error FROM transcripts WHERE recording_id=?",
+        row = c.execute("""SELECT status, paragraphs, processed, error, transcript_chars, transcript_size
+                           FROM transcripts WHERE recording_id=?""",
                         (rec_id,)).fetchone()
-        return dict(row) if row else {"status": "unavailable", "paragraphs": None, "error": ""}
+        return dict(row) if row else {"status": "unavailable", "paragraphs": None, "error": "",
+                                     "transcript_chars": 0, "transcript_size": 0}
 
 
 def get_recording(rec_id):
@@ -239,6 +289,7 @@ def dashboard_stats():
     """看板统计：任务概览 + 产物概览 + 今日数据 + 最近产物。"""
     today = datetime.now().strftime("%Y-%m-%d")
     with _conn() as c:
+        c.execute("BEGIN")
         task_total = c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         task_enabled = c.execute("SELECT COUNT(*) FROM tasks WHERE enabled=1").fetchone()[0]
         rec_total = c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0]
@@ -246,6 +297,10 @@ def dashboard_stats():
         rec_failed = c.execute("SELECT COUNT(*) FROM recordings WHERE status='failed'").fetchone()[0]
         total_duration = c.execute("SELECT COALESCE(SUM(duration),0) FROM recordings").fetchone()[0]
         total_size = c.execute("SELECT COALESCE(SUM(file_size),0) FROM recordings").fetchone()[0]
+        removed = c.execute("SELECT * FROM removed_recording_totals WHERE id=1").fetchone()
+        transcript_chars, transcript_size = c.execute(
+            "SELECT COALESCE(SUM(transcript_chars),0), COALESCE(SUM(transcript_size),0) FROM transcripts"
+        ).fetchone()
         today_count = c.execute(
             "SELECT COUNT(*) FROM recordings WHERE start_time LIKE ?", (today + "%",)
         ).fetchone()[0]
@@ -264,6 +319,11 @@ def dashboard_stats():
         "rec_failed": rec_failed,
         "total_duration": total_duration,
         "total_size": total_size,
+        "lifetime_duration": total_duration + removed["duration"],
+        "lifetime_audio_size": total_size + removed["file_size"],
+        "lifetime_count": rec_completed + rec_failed + removed["count"],
+        "transcript_chars": transcript_chars,
+        "transcript_size": transcript_size,
         "today_count": today_count,
         "today_duration": today_duration,
         "today_size": today_size,

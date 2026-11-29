@@ -42,6 +42,21 @@ class CleanupTests(unittest.TestCase):
             )
         return rec, path
 
+    def test_dashboard_counts_audio_kept_after_task_deletion(self):
+        from app.main import api_dashboard
+
+        _, path = self.record()
+        audio_size = path.stat().st_size
+        db.delete_recordings_by_task(self.task)
+        db.delete_task(self.task)
+        db.init_db()
+        stats = api_dashboard()
+        self.assertEqual((stats["lifetime_count"], stats["lifetime_duration"], stats["lifetime_audio_size"]),
+                         (1, 2, audio_size))
+        self.assertEqual(stats["remaining_audio_size"], audio_size)
+        path.unlink()
+        self.assertEqual(api_dashboard()["remaining_audio_size"], 0)
+
     def test_default_persistence_and_exact_boundary(self):
         settings = cleanup.policy()
         self.assertEqual(

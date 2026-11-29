@@ -68,7 +68,13 @@ function duration(seconds) {
   );
 }
 function size(n) {
-  return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.round((n || 0) / 1024) + " KB";
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GiB";
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MiB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+  return (n || 0) + " B";
+}
+function manuscriptMetrics(record) {
+  return (record.transcript_chars || 0).toLocaleString() + " 字 · 文稿 " + size(record.transcript_size);
 }
 function notify(msg) {
   $("#toast").textContent = msg;
@@ -186,6 +192,7 @@ function recRow(r) {
         r.start_time,
         duration(r.duration),
         isTranscriptOnly(r) ? "音频已删除" : size(r.file_size),
+        manuscriptMetrics(r),
       ].join(" · "),
     ) +
     badge(recordingLabel(r), tone) +
@@ -342,8 +349,10 @@ async function refresh() {
       const stats = [
         ["今日录音", data.today_count, "合计 " + duration(data.today_duration)],
         ["录制任务", data.task_total, "已启用 " + data.task_enabled + " 个"],
-        ["累计录音", data.rec_total, "完成 " + data.rec_completed + " · 失败 " + data.rec_failed],
-        ["录音总时长", duration(data.total_duration), "占用 " + size(data.total_size)],
+        ["累计录制时长", duration(data.lifetime_duration), data.lifetime_count.toLocaleString() +
+          " 条 · 累计音频 " + size(data.lifetime_audio_size)],
+        ["剩余录音文件占用", size(data.remaining_audio_size), "音频与文稿合计 " +
+          size(data.remaining_storage_size) + " · " + manuscriptMetrics(data)],
       ];
       updateHTML(
         "#stat-cards",
@@ -622,14 +631,7 @@ function openReader(r, inline = false) {
   reading = r;
   readerState = null;
   $("#reader-title").textContent = r.task_name || "任务 #" + r.task_id;
-  $("#record-meta").textContent = [
-    r.start_time,
-    r.end_time ? "结束 " + r.end_time : "",
-    duration(r.duration),
-    isTranscriptOnly(r) ? "音频已删除 · 文稿已保留" : size(r.file_size),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  renderRecordMeta(r);
   $("#audio-panel").hidden = !r.file_url;
   if (r.file_url) audio.src = r.file_url;
   renderFileActions(r);
@@ -643,6 +645,17 @@ function openReader(r, inline = false) {
   if (!inline && !$("#reader").open) $("#reader").showModal();
   if (r.status === "completed" || isTranscriptOnly(r)) loadTranscript();
 }
+function renderRecordMeta(r, transcript = r) {
+  $("#record-meta").textContent = [
+    r.start_time,
+    r.end_time ? "结束 " + r.end_time : "",
+    duration(r.duration),
+    isTranscriptOnly(r) ? "音频已删除 · 文稿已保留" : size(r.file_size),
+    manuscriptMetrics(transcript),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 let pendingTranscript = null;
 async function loadTranscript() {
   const rec = reading;
@@ -652,6 +665,7 @@ async function loadTranscript() {
   try {
     const data = await api("recordings/" + rec.id + "/transcript");
     if (reading !== rec) return;
+    renderRecordMeta(rec, data);
     const groups = data.paragraphs;
     const label = transcriptStates[data.status];
     readerState = data.status;
