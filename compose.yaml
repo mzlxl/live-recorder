@@ -13,7 +13,7 @@ services:
     memswap_limit: ${RECORDER_MEMORY_SWAP:-1536m}
     shm_size: 128m
     ports:
-      - "127.0.0.1:${RECORDER_PUBLISHED_PORT:-18080}:8000"
+      - "127.0.0.1:${RECORDER_PUBLISHED_PORT:-8888}:8000"
     volumes:
       - recorder-data:/opt/recorder/storage
       - type: bind

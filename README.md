@@ -148,13 +148,17 @@ docker compose ps
 
 如果服务器无法下载模型，可从已下载的机器用 SCP 传入 `models/`，核对同一 SHA-256 后启动。国内需要构建镜像时，可为构建命令设置 `DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn` 和 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
-服务默认绑定服务器的 `127.0.0.1:18080`。应用管理接口可操作录音、任务及文稿，远程访问请在客户端开 SSH 隧道，将 `tc` 换成实际的 SSH 主机名或别名。
+容器在内部监听 8000，Compose 默认将其发布到服务器的 `127.0.0.1:8888`。该地址只接受服务器本机的连接。即使云安全组放行 8888，公网 IP 上的同一端口也无法访问。远程访问可在客户端建立 SSH 隧道，将 `tc` 换成实际的 SSH 主机名或别名。
 
 ```sh
-ssh -N -L 18080:127.0.0.1:18080 tc
+ssh -N -L 8888:127.0.0.1:8888 tc
 ```
 
-浏览器打开 [录制工作台](http://127.0.0.1:18080)。服务端如需换端口，可设置 `RECORDER_PUBLISHED_PORT` 并同步修改隧道的远端端口。可在仓库根目录的本地 `.env` 中保存端口、镜像源和资源设置。资源可通过 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 调整，最后一项是内存与交换空间的合计上限。
+浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限。
+
+如需公网浏览器访问，使用带身份验证的 HTTPS 反向代理，将工作台和 API 一起代理到 `http://127.0.0.1:8888`。云安全组只需放行代理使用的 HTTPS 端口。应用的管理接口可以直接操作录音、任务及文稿，认证应覆盖代理的全部路径。
+
+Chromium、ffmpeg、OpenCC 和 whisper.cpp 依赖均随镜像安装。量化模型保存在宿主机 `models/`，以只读方式挂载进容器。可用 `docker compose ps` 查看健康状态，并在服务器运行 `curl -fsS http://127.0.0.1:8888/api/status` 查看采集组件。
 
 从同一目录更新和查看日志：
 
