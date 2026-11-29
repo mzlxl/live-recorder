@@ -14,8 +14,20 @@ services:
     shm_size: 128m
     ports:
       - "${RECORDER_BIND_ADDRESS:-127.0.0.1}:${RECORDER_PUBLISHED_PORT:-8888}:8000"
+    environment:
+      RECORDER_AUTH_SECURE_COOKIE: "${RECORDER_AUTH_SECURE_COOKIE:-0}"
     volumes:
-      - recorder-data:/opt/recorder/storage
+      - type: bind
+        source: ./storage
+        target: /opt/recorder/storage
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.auth.json
+        target: /opt/recorder/.auth.json
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./models/ggml-small-q5_1.bin
         target: /models/ggml-small-q5_1.bin
@@ -23,7 +35,7 @@ services:
         bind:
           create_host_path: false
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/tasks', timeout=3).close()"]
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -33,6 +45,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  recorder-data:

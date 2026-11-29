@@ -81,6 +81,11 @@ async function api(path, method = "GET", data) {
     headers: data ? { "Content-Type": "application/json" } : {},
     body: data ? JSON.stringify(data) : undefined,
   });
+  if (response.status === 401) {
+    location.replace("/login");
+    throw new Error("请先登录");
+  }
+  if (response.status === 204) return;
   const result = await response.json();
   if (!response.ok || result?.ok === false) {
     const detail = result.detail || result.msg;
@@ -92,6 +97,17 @@ async function api(path, method = "GET", data) {
   }
   return result;
 }
+$("#btn-logout").addEventListener("click", async () => {
+  try {
+    await api("logout", "POST");
+    location.replace("/login");
+  } catch (error) {
+    notify(error.message);
+  }
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) location.reload();
+});
 function updateHTML(selector, html) {
   const el = $(selector);
   if (el._markup !== html) {

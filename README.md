@@ -29,7 +29,7 @@ live-recorder-system/
 
 ## 一键初始化（推荐）
 
-三端通用，幂等：已装的步骤自动跳过，跑完直接启动即可。
+三端通用，幂等：已装的步骤自动跳过。首次启动前需设置管理员账号。
 
 ```bash
 macOS / Linux:   ./install.sh            # 或 python3 install.py
@@ -47,7 +47,8 @@ Windows: 检测 VB-Cable 并给出手动安装指引）→ 冒烟测试。
 跑完：
 
 ```bash
-.venv/bin/python run.py         # Windows: .venv\Scripts\python.exe run.py
+.venv/bin/python run.py --setup-auth  # 首次使用，Windows 将解释器换成 .venv\Scripts\python.exe
+.venv/bin/python run.py              # Windows: .venv\Scripts\python.exe run.py
 # 打开 http://127.0.0.1:8000
 ```
 
@@ -99,12 +100,16 @@ pactl load-module module-null-sink sink_name=recording
 
 # 3. 启动（自动 headless 模式）
 export PULSE_SOURCE=recording.monitor
+python run.py --setup-auth  # 首次使用
 python run.py
 ```
 
 ## 启动
 
+首次使用时，在项目根目录运行设置命令，按提示输入用户名和至少 12 个字符的密码。默认用户名是 `admin`。工作台使用这个管理员账号登录，页面提供退出操作。项目根目录的 `.auth.json` 只保存用户名、盐和密码哈希，由 Git 忽略。登录有效期为 12 小时，退出或重启服务后需要重新登录。
+
 ```bash
+python run.py --setup-auth  # 首次使用或重置密码
 python run.py
 # 打开 http://127.0.0.1:8000
 ```
@@ -138,13 +143,34 @@ python run.py
 ```sh
 git clone https://github.com/mzlxl/live-recorder.git live-recorder-system
 cd live-recorder-system
-mkdir -p models
+python3 run.py --setup-auth
+mkdir -p models storage
 curl -fL --retry 2 -o models/ggml-small-q5_1.bin.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
 echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  models/ggml-small-q5_1.bin.part' | sha256sum -c - &&
   mv models/ggml-small-q5_1.bin.part models/ggml-small-q5_1.bin
 docker compose up -d --build --wait
 docker compose ps
 ```
+
+服务器只有 Docker 时，可以先运行 `docker compose build`，再在项目根目录用镜像设置账号：
+
+```sh
+docker run --rm -it --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$PWD,target=/setup" \
+  -e RECORDER_AUTH_FILE=/setup/.auth.json live-recorder:local python run.py --setup-auth
+```
+
+### 维护管理员账号
+
+在宿主机的部署目录运行以下命令，确认替换后输入用户名和新密码。使用原用户名即可只改密码。密码至少 12 个字符。
+
+```sh
+cd ~/live-recorder-system
+python3 run.py --setup-auth
+docker compose up -d --force-recreate --wait recorder
+```
+
+`.auth.json` 位于部署目录，包含用户名和密码哈希，容器只读挂载。设置命令会原子替换文件，上面的重建命令会挂载新文件并使旧会话失效。请在没有录制或转写任务运行时重建服务。
 
 如果服务器无法下载模型，可从已下载的机器用 SCP 传入 `models/`，核对同一 SHA-256 后启动。国内需要构建镜像时，可为构建命令设置 `DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn` 和 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`。
 
@@ -156,11 +182,9 @@ ssh -N -L 8888:127.0.0.1:8888 tc
 
 浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限。
 
-如需公网直连，在服务器的 `.env` 设置 `RECORDER_BIND_ADDRESS=0.0.0.0`，执行 `docker compose up -d --wait`，并在云安全组放行 TCP 8888。通过 `http://服务器公网IP:8888/` 访问。公网 IP 由云平台做地址转换时，Compose 仍绑定 `0.0.0.0`。工作台和 API 没有内置登录，建议在云安全组把来源限制为自己的公网 IP。
+公网访问请保留默认回环绑定，由 HTTPS 反向代理将所有路径转发至 `http://127.0.0.1:8888`，并保留原始 `Host` 请求头。在 Compose 的 `.env` 设置 `RECORDER_AUTH_SECURE_COOKIE=1`，执行 `docker compose up -d --wait`，随后通过 HTTPS 域名登录。普通本机访问和 SSH 隧道使用默认值。
 
-如需通过 HTTPS 和身份验证访问，可保留默认回环绑定，并由反向代理将所有路径转发至 `http://127.0.0.1:8888`。
-
-Chromium、ffmpeg、OpenCC 和 whisper.cpp 依赖均随镜像安装。量化模型保存在宿主机 `models/`，以只读方式挂载进容器。可用 `docker compose ps` 查看健康状态，并在服务器运行 `curl -fsS http://127.0.0.1:8888/api/status` 查看采集组件。
+Chromium、ffmpeg、OpenCC 和 whisper.cpp 依赖均随镜像安装。量化模型保存在宿主机 `models/`，以只读方式挂载进容器。可用 `docker compose ps` 或 `curl -fsS http://127.0.0.1:8888/healthz` 查看服务健康状态，登录工作台后可查看采集组件状态。
 
 从同一目录更新和查看日志：
 
@@ -170,7 +194,30 @@ docker compose up -d --build --wait
 docker compose logs --tail 100 recorder
 ```
 
-SQLite、文稿和录音保存在 Compose 的 `recorder-data` 命名卷。保持同一 Compose 项目名可在更新和重建容器时继续使用原数据。备份时先停止录制并暂停服务，再备份整个卷。已有手动部署需要迁移时，将旧存储目录的内容复制至新卷后再启动。无桌面服务器可在页面内试听和下载。
+### 数据持久化与旧卷迁移
+
+宿主机部署目录的 `storage/` 挂载到容器的 `/opt/recorder/storage`。SQLite 位于 `storage/recorder.db`，文稿在 SQLite 内，音频位于 `storage/recordings/`。容器重启、重新构建或重新创建后会继续读取这两个宿主机挂载。迁移到新机器时，保留同一个 `.auth.json`，并复制整个 `storage/`。备份前应等待录制和转写结束并停止容器。
+
+从旧版 `recorder-data` 命名卷升级时，先更新代码和设置管理员账号，保留旧容器以查到原卷名。确认没有录制或转写运行，且宿主机 `storage/` 为空后，在部署目录用同一个 Shell 执行以下命令：
+
+```sh
+set -e
+old_container=$(docker compose ps -q recorder)
+test -n "$old_container"
+old_volume=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Destination "/opt/recorder/storage") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' "$old_container")
+test -n "$old_volume"
+mkdir -p storage
+test -z "$(find storage -mindepth 1 -print -quit)"
+docker compose build recorder
+docker compose stop recorder
+docker run --rm \
+  --mount "type=volume,source=$old_volume,target=/old,readonly" \
+  --mount "type=bind,source=$PWD/storage,target=/new" \
+  --entrypoint sh live-recorder:local -ec 'test -s /old/recorder.db; cp -a /old/. /new/'
+docker compose up -d --wait recorder
+```
+
+登录后核对原有任务、文稿和录音，再决定何时清理旧卷。旧卷可作为迁移前的备份。
 
 Linux 已有 Python 环境可安装 `pywhispercpp==1.5.1`，将 `RECORDER_WHISPER_CPP_MODEL` 设为量化模型的完整路径，直接运行 `python run.py`。macOS 和 Windows 使用本地 Whisper 命令。Linux 轻量模式在独立进程中转写，优先检查和录制直播，浏览器和识别模型轮流占用资源。转写用 CPU 双线程依次处理任务，每次解码约两分钟，在块尾的低能量处切分；每块的文稿及进度一起写入 SQLite，重启从已保存的位置继续。长时间连续直播的吞吐量取决于 CPU 和发言密度，应按实机处理耗时判断队列能否追上录制。
 

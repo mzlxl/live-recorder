@@ -1,23 +1,27 @@
 """使用独立临时库，从 Web 页面验收真实直播、后台转写、音频和文稿操作。"""
 import argparse
 import contextlib
+import secrets
 import shutil
 import socket
 import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import uvicorn
+from fastapi.staticfiles import StaticFiles
 from opencc import OpenCC
 from playwright.sync_api import expect, sync_playwright
 
 import config
-from app import db
+from app import auth, db
 from app.recorder import detect_ffmpeg
 from verify_recording import probe_audio
 
 PROFILE = "https://www.douyin.com/user/MS4wLjABAAAAN0PVGSv5hRvO6_3Ug8gYAsRyay5JtackGdBF66YgamU?from_tab_name=main"
+CREDENTIALS = {"username": "test-admin", "password": secrets.token_urlsafe(24)}
 
 
 @contextlib.contextmanager
@@ -27,8 +31,15 @@ def isolated_service(work):
     Path(config.STORAGE_DIR).mkdir()
     config.MAX_RECORD_DURATION = 70
     config.POLL_INTERVAL = 2
+    auth_file = work / ".auth.json"
+    auth.save_credentials(auth_file, **CREDENTIALS)
     from app.main import app
-    with socket.socket() as sock:
+    recordings = next(route for route in app.routes if route.name == "recordings")
+    with (
+        patch.object(config, "AUTH_FILE", auth_file),
+        patch.object(recordings, "app", StaticFiles(directory=config.STORAGE_DIR)),
+        socket.socket() as sock,
+    ):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
@@ -45,6 +56,11 @@ def isolated_service(work):
             thread.join(15)
 
 
+def sign_in(page, url):
+    response = page.request.post(url + "/api/login", data=CREDENTIALS)
+    assert response.status == 204
+
+
 def pick(page, trigger, label):
     trigger.click()
     page.get_by_role("option", name=label, exact=True).click()
@@ -52,6 +68,7 @@ def pick(page, trigger, label):
 
 def layouts(browser, url):
     page = browser.new_page(reduced_motion="reduce")
+    sign_in(page, url)
     for w, h in [(1920, 1080), (1440, 900), (375, 667), (844, 390), (768, 1024)]:
         page.set_viewport_size({"width": w, "height": h})
         page.goto(url)
@@ -97,6 +114,7 @@ def layouts(browser, url):
 
 def verify_live(browser, url, profile, work):
     page = browser.new_page(accept_downloads=True, permissions=["clipboard-read", "clipboard-write"])
+    sign_in(page, url)
     desktop = page.request.get(url + "/api/status").json()["desktop_files"]
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -210,6 +228,7 @@ def verify_retry(browser, url, profile, work):
         c.execute("UPDATE recordings SET file_path=?,file_size=7,status='completed' WHERE id=?",
                   (str(path), rec_id))
     page = browser.new_page(viewport={"width": 375, "height": 667})
+    sign_in(page, url)
     try:
         page.goto(url + "/#recordings")
         page.locator("[data-action=read]").click()

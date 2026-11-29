@@ -3,11 +3,16 @@
 import json
 import os
 import re
+import secrets
+import time
+from collections import deque
 from urllib.parse import urlsplit, quote
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt, field_validator
 
@@ -28,7 +33,7 @@ def validate_interval(value):
     return value
 
 import config
-from app import cleanup, db, executor, fsutils, transcription
+from app import auth, cleanup, db, executor, fsutils, transcription
 from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
@@ -37,6 +42,9 @@ from app.recorder.loopback import LoopbackCapture
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.credentials = auth.load_credentials(config.AUTH_FILE)
+    app.state.sessions = {}
+    app.state.login_attempts = deque()
     db.init_db()
     reload_jobs()
     reload_cleanup_job()
@@ -51,6 +59,98 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="直播录制系统", lifespan=lifespan)
+SESSION_COOKIE = "recorder_session"
+SESSION_SECONDS = 12 * 60 * 60
+PUBLIC_ROUTES = {("GET", "/login"), ("GET", "/healthz"), ("POST", "/api/login")}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    method, path = request.method, request.url.path
+    if method not in {"GET", "HEAD", "OPTIONS"}:
+        scheme = "https" if config.AUTH_SECURE_COOKIE else request.url.scheme
+        origin = request.headers.get("origin")
+        if ((origin is not None and origin != f"{scheme}://{request.url.netloc}")
+                or request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}):
+            return JSONResponse({"detail": "拒绝跨站请求"}, status_code=403)
+
+    if (method, path) not in PUBLIC_ROUTES:
+        token = request.cookies.get(SESSION_COOKIE)
+        sessions = request.app.state.sessions
+        if sessions.get(token, 0) <= time.monotonic():
+            sessions.pop(token, None)
+            if path == "/api" or path.startswith(("/api/", "/recordings/")) or path == "/recordings":
+                return JSONResponse({"detail": "请先登录"}, status_code=401,
+                                    headers={"Cache-Control": "no-store"})
+            return RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
+
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/healthz", include_in_schema=False)
+def health():
+    return {"ok": True}
+
+
+@app.get("/login", include_in_schema=False)
+def login_page():
+    return FileResponse(os.path.join(config.WEB_DIR, "login.html"))
+
+
+@app.post("/api/login", include_in_schema=False)
+async def login(request: Request):
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "请发送 JSON")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(413, "登录请求过大")
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+        username, password = data["username"], data["password"]
+        if not isinstance(username, str) or not 1 <= len(username) <= 64:
+            raise ValueError
+        if not isinstance(password, str) or not 1 <= len(password) <= 256:
+            raise ValueError
+        password.encode("utf-8")
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(400, "登录请求格式无效") from None
+
+    now = time.monotonic()
+    attempts = request.app.state.login_attempts
+    while attempts and attempts[0] <= now - 60:
+        attempts.popleft()
+    if len(attempts) >= 10:
+        raise HTTPException(429, "登录请求过多，请稍后再试")
+    attempts.append(now)
+    if not await run_in_threadpool(auth.valid_login, request.app.state.credentials, username, password):
+        raise HTTPException(401, "用户名或密码错误")
+    if now in attempts:
+        attempts.remove(now)
+
+    sessions = request.app.state.sessions
+    now = time.monotonic()
+    for token, expires in list(sessions.items()):
+        if expires <= now:
+            del sessions[token]
+    sessions.pop(request.cookies.get(SESSION_COOKIE), None)
+    token = secrets.token_urlsafe(32)
+    sessions[token] = now + SESSION_SECONDS
+    response = Response(status_code=204)
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
+                        secure=config.AUTH_SECURE_COOKIE, samesite="strict")
+    return response
+
+
+@app.post("/api/logout", include_in_schema=False)
+async def logout(request: Request):
+    request.app.state.sessions.pop(request.cookies.get(SESSION_COOKIE), None)
+    response = Response(status_code=204)
+    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=config.AUTH_SECURE_COOKIE, samesite="strict")
+    return response
 
 
 # ---------- 模型 ----------

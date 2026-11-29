@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """直播录制系统 · 跨平台环境初始化（macOS / Linux / Windows）
 
-幂等：已安装的步骤自动跳过；跑完直接 `python run.py` 即可使用。
+幂等：已安装的步骤自动跳过；首次启动前需设置管理员账号。
 
 用法：
     python3 install.py                # 全自动安装（已装跳过）
@@ -578,11 +578,12 @@ def summary():
         print(paint(" 体检完成（--check 未做任何改动）。去掉 --check 即可自动安装。", C_WARN))
         return 0
 
+    python = r".venv\Scripts\python.exe" if IS_WIN else ".venv/bin/python"
+    if not (ROOT / ".auth.json").is_file():
+        print(" 首次使用，设置管理员账号：")
+        print(f"   {python} run.py --setup-auth")
     print(" 环境就绪，启动：")
-    if IS_WIN:
-        print(r"   .venv\Scripts\python.exe run.py")
-    else:
-        print("   .venv/bin/python run.py")
+    print(f"   {python} run.py")
     print(" 浏览器打开 http://127.0.0.1:8000")
     if warn:
         print()

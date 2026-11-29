@@ -3,10 +3,13 @@
 import os
 import platform
 import shutil
+from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STORAGE_DIR = os.path.join(BASE_DIR, "storage", "recordings")
 WEB_DIR = os.path.join(BASE_DIR, "web")
+AUTH_FILE = Path(os.environ.get("RECORDER_AUTH_FILE", os.path.join(BASE_DIR, ".auth.json")))
+AUTH_SECURE_COOKIE = os.environ.get("RECORDER_AUTH_SECURE_COOKIE", "0") == "1"
 
 # 优先使用项目内的 Chromium，避免依赖全局 Playwright 浏览器缓存
 _local_browsers = os.path.join(BASE_DIR, ".pw-browsers")

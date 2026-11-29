@@ -9,7 +9,7 @@ from playwright.sync_api import expect, sync_playwright
 
 import config
 from app import db
-from test_e2e import PROFILE, isolated_service, pick
+from test_e2e import CREDENTIALS, PROFILE, isolated_service, pick, sign_in
 
 
 def add_record(task, transcript=True):
@@ -33,12 +33,45 @@ def add_record(task, transcript=True):
     return rec_id, path
 
 
+def verify_auth(page, url):
+    assert page.request.get(url + "/healthz").json() == {"ok": True}
+    assert page.request.get(url + "/api/tasks").status == 401
+    assert page.request.get(url + "/recordings/sample.wav").status == 401
+    assert page.request.get(url + "/docs", max_redirects=0).status == 303
+    assert page.request.post(
+        url + "/api/login", headers={"Content-Type": "application/json"}, data="{}"
+    ).status == 400
+    assert page.request.post(
+        url + "/api/login", headers={"Origin": "https://example.test"}, data=CREDENTIALS
+    ).status == 403
+    page.goto(url)
+    expect(page).to_have_url(url + "/login")
+    page.get_by_label("用户名").fill(CREDENTIALS["username"])
+    page.get_by_label("密码").fill("incorrect-password")
+    page.get_by_role("button", name="登录").click()
+    expect(page.get_by_role("alert")).to_have_text("用户名或密码错误")
+    page.get_by_label("密码").fill(CREDENTIALS["password"])
+    page.get_by_role("button", name="登录").click()
+    expect(page).to_have_url(url + "/")
+    assert page.request.get(url + "/api/tasks").status == 200
+    cookie, = page.context.cookies()
+    assert cookie["httpOnly"] and cookie["sameSite"] == "Strict"
+    page.get_by_role("button", name="退出").click()
+    expect(page).to_have_url(url + "/login")
+    assert page.request.get(
+        url + "/api/tasks", headers={"Cookie": f'{cookie["name"]}={cookie["value"]}'}
+    ).status == 401
+    sign_in(page, url)
+
+
 def verify(page, url, engine):
     task = db.create_task(engine, PROFILE)
     one, first_file = add_record(task)
     two, second_file = add_record(task)
     three, third_file = add_record(task)
     missing, fourth_file = add_record(task, False)
+    audio = page.request.get(url + f"/recordings/{first_file.name}", headers={"Range": "bytes=0-43"})
+    assert audio.status == 206 and audio.body().startswith(b"RIFF")
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.goto(url + "/?settings=cleanup#recordings")
@@ -169,6 +202,7 @@ if __name__ == "__main__":
                     viewport={"width": width, "height": 780},
                     permissions=["clipboard-read", "clipboard-write"] if name == "chromium" else [],
                 )
+                verify_auth(page, url)
                 verify(page, url, name)
                 browser.close()
                 print(f"PASS {name} {width}px 单删、批删、保留文稿、筛选、取消、跳过和清理设置", flush=True)
