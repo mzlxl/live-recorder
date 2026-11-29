@@ -98,7 +98,7 @@ async function deleteSelection(ids, keep) {
 function showPolicySummary(settings) {
   $("#policy-summary").textContent = settings.enabled
     ? "每天 " + settings.run_at + " · 保留 " + settings.retention_days + " 天"
-    : "自动清理已关闭";
+    : "定时清理已关闭";
 }
 
 async function loadPolicySummary() {
@@ -143,11 +143,11 @@ function initLibrary() {
       "mode",
     );
   };
-  for (const button of document.querySelectorAll("[data-open-policy]"))
-    button.onclick = openPolicy;
+  const policyButtons = document.querySelectorAll("[data-open-policy]");
+  for (const button of policyButtons) button.onclick = openPolicy;
   async function openPolicy(event) {
     const opener = event.currentTarget;
-    opener.disabled = true;
+    for (const button of policyButtons) button.disabled = true;
     try {
       const settings = await api("cleanup-policy");
       showPolicySummary(settings);
@@ -166,7 +166,7 @@ function initLibrary() {
     } catch (e) {
       notify(e.message);
     } finally {
-      opener.disabled = false;
+      for (const button of policyButtons) button.disabled = false;
     }
   }
   $("#policy-enabled").onchange = (e) => {
@@ -193,7 +193,7 @@ function initLibrary() {
       });
       showPolicySummary(settings);
       $("#policy-dialog").close();
-      notify("自动清理设置已保存");
+      notify("定时清理设置已保存");
     } catch (err) {
       $("#policy-error").textContent = err.message;
       $("#policy-error").hidden = false;
@@ -201,4 +201,10 @@ function initLibrary() {
       submit.disabled = false;
     }
   };
+  const url = new URL(location.href);
+  if (url.searchParams.get("settings") === "cleanup") {
+    $("#global-policy").click();
+    url.searchParams.delete("settings");
+    history.replaceState(history.state, "", url);
+  }
 }

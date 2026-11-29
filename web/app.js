@@ -986,7 +986,7 @@ $("#filter-task").onchange = () => {
 };
 window.addEventListener("hashchange", () => {
   navigate();
-  $("#main").focus();
+  $("#main").focus({ preventScroll: true });
 });
 $("#page-date").textContent = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric",

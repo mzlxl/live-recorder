@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=workspace-cleanup" />
+    <link rel="stylesheet" href="style.css?v=scheduled-cleanup" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -18,7 +18,12 @@
         <a href="#recordings" data-tab="recordings"><i data-icon="library"></i>录音库</a>
         <a href="#dashboard" data-tab="dashboard"><i data-icon="dashboard"></i>总览</a>
       </nav>
-      <button class="primary" id="btn-add"><i data-icon="plus"></i>新建任务</button>
+      <div class="header-actions">
+        <button type="button" id="global-policy" data-open-policy aria-haspopup="dialog" aria-controls="policy-dialog">
+          <i data-icon="clock"></i>定时清理
+        </button>
+        <button class="primary" id="btn-add"><i data-icon="plus"></i>新建任务</button>
+      </div>
     </header>
     <main tabindex="-1" id="main">
       <p id="load-error" role="alert" hidden></p>
@@ -57,9 +62,6 @@
             </button>
           </div>
           <div id="task-list"></div>
-          <button type="button" class="workspace-policy" data-open-policy aria-haspopup="dialog">
-            <i data-icon="clock"></i>自动清理
-          </button>
           <div class="system">
             <span class="dot"></span><span id="status-bar">正在连接设备…</span>
           </div>
@@ -97,7 +99,7 @@
             <h1>录音与文稿</h1>
             <div class="policy-entry">
               <span id="policy-summary" class="meta"></span>
-              <button type="button" id="policy-open" data-open-policy aria-haspopup="dialog"><i data-icon="clock"></i>自动清理</button>
+              <button type="button" id="policy-open" data-open-policy aria-haspopup="dialog" aria-controls="policy-dialog">修改清理规则</button>
             </div>
           </div>
         </header>
@@ -188,14 +190,14 @@
     <dialog id="policy-dialog" aria-labelledby="policy-title">
       <form id="policy-form" novalidate>
         <header>
-          <h2 id="policy-title">自动清理</h2>
+          <h2 id="policy-title">定时清理</h2>
           <button class="close" data-close type="button" aria-label="关闭">
             <i data-icon="close"></i>
           </button>
         </header>
         <div class="form-body">
           <label class="policy-switch"
-            ><span>启用自动清理<small>应用于录音库的全部任务</small></span
+            ><span>启用定时清理<small>应用于录音库的全部任务</small></span
             ><input type="checkbox" role="switch" id="policy-enabled"
           /></label>
           <fieldset class="policy-fields" id="policy-fields">
@@ -328,7 +330,7 @@
     </dialog>
     <div class="toast" id="toast" role="status"></div>
     <script src="controls.js?v=workspace-cleanup"></script>
-    <script src="library.js?v=workspace-cleanup"></script>
-    <script src="app.js?v=workspace-cleanup"></script>
+    <script src="library.js?v=scheduled-cleanup"></script>
+    <script src="app.js?v=scheduled-cleanup"></script>
   </body>
 </html>

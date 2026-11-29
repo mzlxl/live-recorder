@@ -168,8 +168,13 @@ nav a[aria-current="page"] {
   background: #eaf0fa;
   color: var(--accent);
 }
-#btn-add {
+.header-actions {
+  display: flex;
+  gap: 8px;
   margin-left: auto;
+}
+.header-actions button {
+  white-space: nowrap;
 }
 .workspace {
   display: grid;
@@ -268,9 +273,6 @@ nav a[aria-current="page"] {
   gap: 8px;
   color: var(--muted);
   font-size: 12px;
-}
-.workspace-policy {
-  margin-top: 12px;
 }
 .dot {
   width: 7px;
@@ -1489,6 +1491,18 @@ audio {
   }
 }
 @media (max-width: 540px) {
+  .appbar {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  .appbar nav {
+    order: 1;
+    width: 100%;
+  }
+  .appbar nav a {
+    flex: 1;
+    justify-content: center;
+  }
   .transport {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto minmax(30px, 54px) auto;
