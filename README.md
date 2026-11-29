@@ -136,6 +136,25 @@ python run.py
 
 顶部「新建任务」左侧的「定时清理」可从工作台、录音库和总览打开，也可直接访问 [定时清理设置](http://127.0.0.1:8000/?settings=cleanup#recordings)。该设置保存全局策略，默认开启，每天北京时间 03:00 删除结束超过 30 天的录音与文稿。可更改保留天数、执行时分、删除内容或关闭任务。服务需要在执行时间运行；保存设置后从下一次计划时间生效。自动清理会跳过正在录制、排队转写、正在转写及已仅保留文稿的记录。选择保留文稿时，尚无完整文稿的录音也会跳过。最近一次执行结果可在设置中查看。
 
+## 知识库
+
+在工作台的「知识库」页建库，再在新建或编辑录制任务时选择目标库。录音开始时记录归属，改绑只影响后续录音。关联录音完成转写后自动入库，可按任务及日期搜索原文、提问和查看场次纪要。点击引用可定位原文，有音频时可跳转回听。
+
+全文检索无需模型服务。要使用纪要、问答或语义搜索，可配置以下环境变量。Docker Compose 部署可用同目录的 `.env`，配置变更后需重启服务。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `RECORDER_AI_BASE_URL` | 服务商的 OpenAI 兼容 API 基础地址，如 `https://provider.example/v1` |
+| `RECORDER_AI_API_KEY` | 有对应模型权限的 API Key，仅在服务端使用 |
+| `RECORDER_AI_CHAT_MODEL` | 聊天模型名称，启用纪要、候选知识条目和问答 |
+| `RECORDER_AI_EMBEDDING_MODEL` | 可选的向量模型名称，启用关键词与语义混合搜索 |
+
+配置模型后，相关文稿片段和检索查询会发送给模型服务商，实际额度和费用以服务商为准。向量失败时仍可做全文搜索。聊天模型不可用时，问答会返回找到的原文。后台模型失败可在场次列表中重试。
+
+知识库引用随原文稿保留。要长期积累，请将「定时清理」设为仅删音频、保留文稿，或延长保留期。删除录音及文稿也会清除该场次的纪要、片段和索引。
+
+## 部署
+
 ### 小内存 Linux 的 Docker Compose 部署
 
 服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 1.5 核、1152 MiB 内存，给同机服务留出资源。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
@@ -229,6 +248,7 @@ Linux 已有 Python 环境可安装 `pywhispercpp==1.5.1`，将 `RECORDER_WHISPE
 python -m unittest test_transcription # 检查排队、恢复、失败重试和语句时间戳
 python -m unittest test_cleanup       # 检查清理期限、文稿保留和删除失败后的数据
 python test_library_ui.py             # 在三个浏览器引擎验收单条、批量删除和策略设置
+python test_knowledge.py              # 用临时录音和模型替身验收混合检索、问答和引用回听
 python test_e2e.py                  # 使用独立临时库，要求测试主播正在开播
 python verify_recording.py            # 两种采集模式：采集 → 转码 → 解码/音量/播放检查
 python verify_recording.py --file 路径 # 只验证某个产物能否正常打开播放

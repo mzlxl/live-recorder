@@ -1579,3 +1579,38 @@ audio {
     appearance: auto;
   }
 }
+
+.knowledge-panel {
+  padding: 18px;
+  margin-bottom: 16px;
+}
+.knowledge-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  margin: 8px 0 14px;
+}
+.knowledge-panel label {
+  display: grid;
+  gap: 5px;
+}
+.knowledge-panel select,
+#f-knowledge {
+  font: inherit;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid #cdd5e0;
+  border-radius: 7px;
+  min-height: 38px;
+  padding: 7px 12px;
+  max-width: 100%;
+}
+.knowledge-entry {
+  border-top: 1px solid #dce3ed;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.knowledge-answer {
+  white-space: pre-wrap;
+}

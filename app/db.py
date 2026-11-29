@@ -24,6 +24,10 @@ def init_db():
     with _conn() as c:
         c.executescript(
             """
+            CREATE TABLE IF NOT EXISTS knowledge_bases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE
+            );
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -102,6 +106,11 @@ def init_db():
             c.execute("ALTER TABLE tasks ADD COLUMN scan_end TEXT DEFAULT ''")
         if "interval_minutes" not in cols:
             c.execute("ALTER TABLE tasks ADD COLUMN interval_minutes INTEGER")
+        if "knowledge_base_id" not in cols:
+            c.execute("ALTER TABLE tasks ADD COLUMN knowledge_base_id INTEGER REFERENCES knowledge_bases(id)")
+        recording_cols = {r[1] for r in c.execute("PRAGMA table_info(recordings)")}
+        if "knowledge_base_id" not in recording_cols:
+            c.execute("ALTER TABLE recordings ADD COLUMN knowledge_base_id INTEGER REFERENCES knowledge_bases(id)")
 
         transcript_cols = {r[1] for r in c.execute("PRAGMA table_info(transcripts)")}
         if "processed" not in transcript_cols:
@@ -139,19 +148,19 @@ def get_task(task_id):
 
 
 def create_task(name, anchor_home, platform="douyin", anchor_name="", cron="*/10 * * * *",
-                scan_start="", scan_end="", interval_minutes=None):
+                scan_start="", scan_end="", interval_minutes=None, knowledge_base_id=None):
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO tasks(name,platform,anchor_home,anchor_name,cron,interval_minutes,enabled,scan_start,scan_end) "
-            "VALUES(?,?,?,?,?,?,1,?,?)",
-            (name, platform, anchor_home, anchor_name, cron, interval_minutes, scan_start, scan_end),
+            "INSERT INTO tasks(name,platform,anchor_home,anchor_name,cron,interval_minutes,enabled,scan_start,scan_end,"
+            "knowledge_base_id) VALUES(?,?,?,?,?,?,1,?,?,?)",
+            (name, platform, anchor_home, anchor_name, cron, interval_minutes, scan_start, scan_end, knowledge_base_id),
         )
         return cur.lastrowid
 
 
 def update_task(task_id, **fields):
     allowed = {"name", "platform", "anchor_home", "anchor_name", "cron", "interval_minutes",
-               "enabled", "scan_start", "scan_end"}
+               "enabled", "scan_start", "scan_end", "knowledge_base_id"}
     sets, vals = [], []
     for k, v in fields.items():
         if k in allowed:
@@ -191,8 +200,9 @@ def list_recordings(task_id=None, limit=None):
 def create_recording(task_id):
     with _conn() as c:
         cur = c.execute(
-            "INSERT INTO recordings(task_id,start_time,status) VALUES(?,?, 'recording')",
-            (task_id, now_str()),
+            """INSERT INTO recordings(task_id,start_time,status,knowledge_base_id)
+               VALUES(?,?,'recording',(SELECT knowledge_base_id FROM tasks WHERE id=?))""",
+            (task_id, now_str(), task_id),
         )
         return cur.lastrowid
 

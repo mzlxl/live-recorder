@@ -36,7 +36,7 @@ const esc = (value) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
   );
 const intervalOptions = [5, 10, 15, 20, 30, 45, 60, 90, 120];
-const titles = { dashboard: "录制总览", tasks: "录制任务", recordings: "录音与文稿" };
+const titles = { dashboard: "录制总览", tasks: "录制任务", recordings: "录音与文稿", knowledge: "知识库" };
 const transcriptStates = {
   queued: "等待转写",
   running: "正在转写",
@@ -305,6 +305,7 @@ function renderWorkspace() {
 }
 async function refresh() {
   const current = ++revision;
+  if (tab === "knowledge") return;
   const filter = $("#filter-task").value;
   try {
     const [all, data] = await Promise.all([
@@ -406,6 +407,7 @@ function navigate() {
     $("#page-" + link.dataset.tab).hidden = link.dataset.tab !== tab;
   }
   if (tab === "recordings") loadPolicySummary();
+  if (tab === "knowledge") loadKnowledge();
   document.title = titles[tab] + " · 声序";
   refresh();
 }
@@ -483,7 +485,7 @@ function invalidField(field, message) {
 }
 
 async function editor(t) {
-  const platforms = await api("platforms");
+  const [platforms, bases] = await Promise.all([api("platforms"), api("knowledge-bases")]);
   editing = t;
   $("#task-form").reset();
   $("#task-form .form-body").append($("#form-error"));
@@ -498,6 +500,7 @@ async function editor(t) {
   if (t && !t.interval_minutes) frequencies.push(["legacy", "保留原计划 · " + t.cron]);
   setChoices($("#f-frequency"), frequencies, t ? t.interval_minutes || "legacy" : 10);
   $("#f-name").value = t?.name || "";
+  fillKnowledgeSelect($("#f-knowledge"), bases, "不归档到知识库", t?.knowledge_base_id);
   $("#f-home").value = t?.anchor_home || "";
   $("#f-anchor").value = t?.anchor_name || "";
   setClock($("#f-scan-start"), t?.scan_start || "");
@@ -525,6 +528,7 @@ $("#task-form").onsubmit = async (event) => {
       anchor_home: home,
       anchor_name: $("#f-anchor").value.trim(),
       platform: $("#f-platform").value,
+      knowledge_base_id: Number($("#f-knowledge").value) || null,
       scan_start: $("#f-scan-start").dataset.time,
       scan_end: $("#f-scan-end").dataset.time,
     };
@@ -585,8 +589,10 @@ $("#confirm-dialog").onclose = async () => {
 let sentenceButtons = [];
 let highlighted;
 let manuscript = "";
+let referenceTime = null;
 
 function clearReader() {
+  referenceTime = null;
   reading = null;
   readerState = null;
   sentenceEnd = null;
@@ -614,7 +620,7 @@ function renderFileActions(r) {
     (deletion ? '<span class="record-delete-actions">' + deletion + "</span>" : "");
   updateHTML("#file-actions", links);
 }
-function openReader(r, inline = false) {
+function openReader(r, inline = false, start = null) {
   clearReader();
   const content = $("#reader-content");
   (inline ? $("#inline-reader") : $("#reader-home")).append(content);
@@ -629,6 +635,7 @@ function openReader(r, inline = false) {
   $("#sentence-view").setAttribute("aria-pressed", "false");
   $("#transcript-body").classList.remove("sentences");
   reading = r;
+  referenceTime = start;
   readerState = null;
   $("#reader-title").textContent = r.task_name || "任务 #" + r.task_id;
   renderRecordMeta(r);
@@ -705,10 +712,15 @@ async function loadTranscript() {
                 : esc(line.text),
             )
             .join(" ");
-          return `<div class="passage"><time>${duration(group[0].start)}</time><p>${lines}</p></div>`;
+          return `<div class="passage" data-start="${Number(group[0].start)}"><time>${duration(group[0].start)}</time><p>${lines}</p></div>`;
         })
         .join("");
       sentenceButtons = Array.from($("#transcript-body").querySelectorAll(".sentence"));
+      if (referenceTime !== null) {
+        const passage = [...$("#transcript-body").querySelectorAll(".passage")].reverse()
+          .find((item) => Number(item.dataset.start) <= referenceTime);
+        passage?.scrollIntoView({ block: "nearest" });
+      }
       const map = $("#speech-map");
       const ctx = map.getContext("2d");
       if (ctx && groups.length && rec.duration > 0) {
@@ -828,6 +840,9 @@ setChoices(
   rates.map((rate) => [rate, rate + "×"]),
   1,
 );
+audio.addEventListener("loadedmetadata", () => {
+  if (referenceTime !== null) audio.currentTime = Math.min(referenceTime, audio.duration);
+});
 for (const event of ["loadedmetadata", "durationchange", "emptied", "timeupdate"])
   audio.addEventListener(event, syncTransport);
 for (const event of ["play", "pause", "ended", "emptied"])
@@ -1025,6 +1040,7 @@ $("#page-date").textContent = new Intl.DateTimeFormat("zh-CN", {
   weekday: "long",
 }).format(new Date());
 initLibrary();
+initKnowledge();
 navigate();
 status();
 setInterval(() => {

@@ -4,8 +4,10 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import time
 from collections import deque
+from datetime import date
 from urllib.parse import urlsplit, quote
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -33,7 +35,7 @@ def validate_interval(value):
     return value
 
 import config
-from app import auth, cleanup, db, executor, fsutils, transcription
+from app import auth, cleanup, db, executor, fsutils, knowledge, transcription
 from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
@@ -46,15 +48,19 @@ async def lifespan(app: FastAPI):
     app.state.sessions = {}
     app.state.login_attempts = deque()
     db.init_db()
+    knowledge.init()
     reload_jobs()
     reload_cleanup_job()
     scheduler.start()
     stopping, worker = transcription.start()
+    knowledge_stopping, knowledge_worker = knowledge.start()
     try:
         yield
     finally:
         stopping.set()
+        knowledge_stopping.set()
         worker.join()
+        knowledge_worker.join()
         scheduler.shutdown()
 
 
@@ -163,6 +169,7 @@ class TaskIn(BaseModel):
     interval_minutes: Optional[int] = None
     scan_start: str = ""
     scan_end: str = ""
+    knowledge_base_id: PositiveInt | None = None
 
     @field_validator("interval_minutes")
     @classmethod
@@ -185,6 +192,7 @@ class TaskUpdate(BaseModel):
     enabled: Optional[bool] = None
     scan_start: Optional[str] = None
     scan_end: Optional[str] = None
+    knowledge_base_id: PositiveInt | None = None
 
     @field_validator("interval_minutes")
     @classmethod
@@ -242,6 +250,8 @@ def api_tasks():
 
 
 def validate_task(fields):
+    if fields.get("knowledge_base_id") is not None and not knowledge.has_base(fields["knowledge_base_id"]):
+        raise HTTPException(422, "知识库不存在")
     if "name" in fields and not fields["name"].strip():
         raise HTTPException(422, "请填写任务名称")
     if fields.get("platform", "douyin") != "douyin":
@@ -261,7 +271,7 @@ def validate_task(fields):
 def api_create(task: TaskIn):
     validate_task(task.model_dump())
     tid = db.create_task(task.name, task.anchor_home, task.platform, task.anchor_name,
-                         task.cron, task.scan_start, task.scan_end, task.interval_minutes)
+                         task.cron, task.scan_start, task.scan_end, task.interval_minutes, task.knowledge_base_id)
     reload_jobs()
     return {"id": tid}
 
@@ -271,6 +281,8 @@ def api_update(task_id: int, task: TaskUpdate):
     if not db.get_task(task_id):
         raise HTTPException(404, "任务不存在")
     fields = {k: v for k, v in task.model_dump().items() if v is not None}
+    if "knowledge_base_id" in task.model_fields_set:
+        fields["knowledge_base_id"] = task.knowledge_base_id
     if not fields:
         return {"ok": True}
     validate_task(fields)
@@ -346,6 +358,86 @@ def with_file_info(rec):
 @app.get("/api/recordings")
 def api_recordings(task_id: Optional[int] = None):
     return [with_file_info(r) for r in db.list_recordings(task_id)]
+
+
+@app.get("/api/recordings/{rec_id}")
+def api_recording(rec_id: int):
+    rec = db.get_recording(rec_id)
+    if not rec:
+        raise HTTPException(404, "录音不存在")
+    task = db.get_task(rec["task_id"])
+    return with_file_info({**rec, "task_name": task["name"] if task else ""})
+
+
+class KnowledgeBaseIn(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class KnowledgeQuery(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    previous_question: str = Field(default="", max_length=500)
+    task_id: PositiveInt | None = None
+    date_from: date | None = None
+    date_to: date | None = None
+
+    @field_validator("question")
+    @classmethod
+    def check_question(cls, value):
+        if not value.strip():
+            raise ValueError("请输入问题或关键词")
+        return value.strip()
+
+    def filters(self):
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise HTTPException(422, "开始日期不能晚于结束日期")
+        return {"task_id": self.task_id, "date_from": self.date_from, "date_to": self.date_to}
+
+
+@app.get("/api/knowledge-bases")
+def api_knowledge_bases():
+    return knowledge.list_bases()
+
+
+@app.post("/api/knowledge-bases", status_code=201)
+def api_create_knowledge_base(body: KnowledgeBaseIn):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "请输入知识库名称")
+    try:
+        return {"id": knowledge.create_base(name)}
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, "知识库名称已存在") from exc
+
+
+def require_knowledge_base(base_id):
+    if not knowledge.has_base(base_id):
+        raise HTTPException(404, "知识库不存在")
+
+
+@app.get("/api/knowledge-bases/{base_id}/sources")
+def api_knowledge_sources(base_id: int):
+    require_knowledge_base(base_id)
+    return knowledge.sources(base_id)
+
+
+@app.post("/api/knowledge-bases/{base_id}/sources/{rec_id}/retry")
+def api_retry_knowledge_source(base_id: int, rec_id: int):
+    require_knowledge_base(base_id)
+    if not knowledge.retry(base_id, rec_id):
+        raise HTTPException(409, "没有可重试的整理任务")
+    return {"ok": True}
+
+
+@app.post("/api/knowledge-bases/{base_id}/search")
+def api_knowledge_search(base_id: int, body: KnowledgeQuery):
+    require_knowledge_base(base_id)
+    return {"matches": knowledge.search(base_id, body.question, **body.filters())}
+
+
+@app.post("/api/knowledge-bases/{base_id}/ask")
+def api_knowledge_ask(base_id: int, body: KnowledgeQuery):
+    require_knowledge_base(base_id)
+    return knowledge.ask(base_id, body.question, body.previous_question.strip(), **body.filters())
 
 
 @app.get("/api/recordings/{rec_id}/transcript")
