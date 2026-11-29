@@ -156,7 +156,9 @@ ssh -N -L 8888:127.0.0.1:8888 tc
 
 浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限。
 
-如需公网浏览器访问，使用带身份验证的 HTTPS 反向代理，将工作台和 API 一起代理到 `http://127.0.0.1:8888`。云安全组只需放行代理使用的 HTTPS 端口。应用的管理接口可以直接操作录音、任务及文稿，认证应覆盖代理的全部路径。
+如需公网直连，在服务器的 `.env` 设置 `RECORDER_BIND_ADDRESS=0.0.0.0`，执行 `docker compose up -d --wait`，并在云安全组放行 TCP 8888。通过 `http://服务器公网IP:8888/` 访问。公网 IP 由云平台做地址转换时，Compose 仍绑定 `0.0.0.0`。工作台和 API 没有内置登录，建议在云安全组把来源限制为自己的公网 IP。
+
+如需通过 HTTPS 和身份验证访问，可保留默认回环绑定，并由反向代理将所有路径转发至 `http://127.0.0.1:8888`。
 
 Chromium、ffmpeg、OpenCC 和 whisper.cpp 依赖均随镜像安装。量化模型保存在宿主机 `models/`，以只读方式挂载进容器。可用 `docker compose ps` 查看健康状态，并在服务器运行 `curl -fsS http://127.0.0.1:8888/api/status` 查看采集组件。
 
