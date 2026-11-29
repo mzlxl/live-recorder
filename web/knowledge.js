@@ -73,11 +73,11 @@ function updateKnowledgeScope() {
 }
 
 function showKnowledgeModelStatus(model) {
-  $("#knowledge-model-status").textContent = model.chat_enabled ? model.chat_model : "聊天模型待配置";
+  $("#knowledge-model-status").textContent = model.chat_enabled ? "聊天模型已启用" : "服务端未配置聊天模型";
   $("#knowledge-model-status").classList.toggle("model-ready", model.chat_enabled);
   $("#knowledge-welcome-hint").textContent = model.chat_enabled
     ? "提问、梳理直播要点，或沿着上一个问题继续聊。"
-    : "配置聊天模型后即可对话，也可以先搜索原文。";
+    : "服务端配置聊天模型后即可对话，也可以先搜索原文。";
 }
 
 function resetKnowledgeConversation() {
@@ -104,72 +104,11 @@ function scrollKnowledgeChat() {
 }
 
 function initKnowledge() {
-  const modelDialog = $("#knowledge-model-dialog");
   const archives = $("#knowledge-archives");
   $("#knowledge-refresh").onclick = () => loadKnowledgeSources();
   $("#knowledge-archives-open").onclick = () => {
     archives.showModal();
     loadKnowledgeSources();
-  };
-  $("#knowledge-model-open").onclick = async () => {
-    try {
-      const model = await api("knowledge-model");
-      $("#knowledge-model-url").value = model.base_url;
-      $("#knowledge-model-chat").value = model.chat_model;
-      $("#knowledge-model-embedding").value = model.embedding_model;
-      $("#knowledge-model-key").value = "";
-      $("#knowledge-model-key").required = !model.has_api_key;
-      $("#knowledge-model-key").placeholder = model.has_api_key ? "已设置，留空沿用" : "请输入 API Key";
-      $("#knowledge-model-error").textContent = "";
-      $("#knowledge-model-transport").hidden = window.isSecureContext;
-      $("#knowledge-model-key").disabled = !window.isSecureContext;
-      $("#knowledge-model-save").disabled = !window.isSecureContext;
-      modelDialog.showModal();
-    } catch (e) {
-      notify(e.message);
-    }
-  };
-  modelDialog.addEventListener("close", () => { $("#knowledge-model-key").value = ""; });
-  $("#knowledge-model-form").onsubmit = async (event) => {
-    event.preventDefault();
-    const button = $("#knowledge-model-save");
-    const error = $("#knowledge-model-error");
-    error.textContent = "";
-    if (!window.isSecureContext) {
-      $("#knowledge-model-transport").hidden = false;
-      return;
-    }
-    const url = $("#knowledge-model-url");
-    const chat = $("#knowledge-model-chat");
-    const key = $("#knowledge-model-key");
-    const invalid = [
-      [url, !url.value.trim() || url.validity.typeMismatch, "请填写完整的模型 API 地址，例如 https://provider.example/v1"],
-      [chat, !chat.value.trim(), "请填写聊天模型名称"],
-      [key, key.required && !key.value.trim(), "请填写 API Key"],
-    ].find(([, failed]) => failed);
-    if (invalid) {
-      error.textContent = invalid[2];
-      invalid[0].focus();
-      return;
-    }
-    button.disabled = true;
-    button.textContent = "正在保存…";
-    try {
-      const model = await api("knowledge-model", "PUT", {
-        base_url: url.value.trim(),
-        chat_model: chat.value.trim(),
-        embedding_model: $("#knowledge-model-embedding").value.trim(),
-        api_key: key.value.trim(),
-      });
-      showKnowledgeModelStatus(model);
-      modelDialog.close();
-      notify("模型配置已保存");
-    } catch (e) {
-      error.textContent = e.message;
-    } finally {
-      button.disabled = false;
-      button.textContent = "保存配置";
-    }
   };
   $("#knowledge-reset").onclick = () => {
     resetKnowledgeConversation();

@@ -1,0 +1,9 @@
+services:
+  recorder:
+    volumes:
+      - type: bind
+        source: ./.model-settings.json
+        target: /opt/recorder/.model-settings.json
+        read_only: true
+        bind:
+          create_host_path: false

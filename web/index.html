@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=knowledge-model-feedback" />
+    <link rel="stylesheet" href="style.css?v=knowledge-model-file" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -131,7 +131,6 @@
       <section id="page-knowledge" class="collection knowledge-page" hidden>
         <header class="knowledge-heading">
           <h1>知识库</h1>
-          <button type="button" id="knowledge-model-open">模型配置</button>
         </header>
         <div class="knowledge-layout">
           <aside class="panel knowledge-sidebar" aria-label="知识库与资料">
@@ -185,24 +184,6 @@
         </div>
       </section>
     </main>
-    <dialog id="knowledge-model-dialog" aria-labelledby="knowledge-model-title">
-      <form id="knowledge-model-form" novalidate>
-        <header>
-          <h2 id="knowledge-model-title">模型配置</h2>
-          <button type="button" class="close" data-close aria-label="关闭"><i data-icon="close"></i></button>
-        </header>
-        <div class="form-body">
-          <p id="knowledge-model-transport" role="alert" hidden>当前是公网 HTTP 连接，无法安全保存 API Key。请通过 HTTPS 或 SSH 隧道打开工作台后再配置。</p>
-          <label>OpenAI 兼容 API 地址<input id="knowledge-model-url" type="url" required maxlength="500" placeholder="https://provider.example/v1" /></label>
-          <label>聊天模型<input id="knowledge-model-chat" required maxlength="200" /></label>
-          <label>Embedding 模型（选填）<input id="knowledge-model-embedding" maxlength="200" /></label>
-          <label>API Key<input id="knowledge-model-key" type="password" maxlength="2000" autocomplete="new-password" /></label>
-          <p class="meta">启用后，提问和相关文稿会发送到所配置的模型服务。</p>
-          <p id="knowledge-model-error" role="alert"></p>
-        </div>
-        <footer><button type="button" data-close>取消</button><button id="knowledge-model-save" class="primary" type="submit">保存配置</button></footer>
-      </form>
-    </dialog>
     <dialog id="knowledge-archives" aria-labelledby="knowledge-archives-title">
       <header>
         <h2 id="knowledge-archives-title">最近归档场次</h2>
@@ -419,7 +400,7 @@
     <div class="toast" id="toast" role="status"></div>
     <script src="controls.js?v=workspace-cleanup"></script>
     <script src="library.js?v=scheduled-cleanup"></script>
-    <script src="knowledge.js?v=3"></script>
+    <script src="knowledge.js?v=4"></script>
     <script src="app.js?v=knowledge-chat"></script>
   </body>
 </html>

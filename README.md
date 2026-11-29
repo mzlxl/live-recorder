@@ -140,7 +140,23 @@ python run.py
 
 在工作台的「知识库」页建库，再在新建或编辑录制任务时选择目标库。录音开始时记录归属，改绑只影响后续录音。关联录音完成转写后自动入库，可按任务及日期搜索原文、提问和查看场次纪要。点击引用可定位原文，有音频时可跳转回听。
 
-全文检索无需模型服务。要使用纪要、对话或语义搜索，管理员可通过 HTTPS 或 SSH 隧道打开工作台，在「知识库 → 模型配置」填写服务地址、模型和 API Key。保存后即时生效，Key 仅存于服务端 `storage/.model-settings.json`，页面只显示是否已填写。这份配置优先于环境变量，请将文件和数据目录备份按敏感数据处理。仍可在首次配置前使用以下环境变量，Docker Compose 部署可用同目录的 `.env`。
+全文检索无需模型服务。要启用 AI，在**部署目录根目录**（与 `compose.yaml` 同级）创建 `.model-settings.json`。在 Linux 上建议先执行 `umask 077`，已有文件用 `chmod 600 .model-settings.json` 收紧权限。
+
+```json
+{
+  "base_url": "https://provider.example/v1",
+  "api_key": "替换为服务商 API Key",
+  "chat_model": "替换为服务商的聊天模型 ID",
+  "embedding_model": ""
+}
+```
+
+- `base_url` 是服务商的 OpenAI 兼容 API 基础地址，例如以 `/v1` 结尾的地址。`api_key` 用于服务端鉴权。
+- `chat_model` 用于对话、纪要和候选知识条目。`embedding_model` 留空则使用关键词检索，填写后启用语义搜索。
+- Docker Compose 部署执行 `docker compose -f compose.yaml -f compose.model.yaml up -d --build --wait recorder`，把配置文件**只读挂载**到容器。Linux 部署也可在宿主机的 `.env` 设定 `COMPOSE_FILE=compose.yaml:compose.model.yaml`，后续沿用普通的 `docker compose up`。如果通过编辑器替换了宿主机文件，请重新创建容器以重新挂载。
+- 直接运行 Python 时自动读取根目录文件。读取优先级是根目录文件、旧版 `storage/.model-settings.json`、下表的环境变量。没有配置时，标准 Compose 部署和知识库全文检索仍可用。
+
+配置只在服务端管理，工作台只显示启用状态。`.model-settings.json`、`.auth.json` 和 `.env` 均已加入 Git 忽略规则，请按敏感信息管理这些文件和备份。
 
 | 环境变量 | 用途 |
 | --- | --- |

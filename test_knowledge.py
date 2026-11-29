@@ -98,28 +98,24 @@ def verify(page, url):
     call("POST", "knowledge-bases", {"name": "AI"}, 409)
     other = call("POST", "knowledge-bases", {"name": "投资"}, 201)["id"]
     model = call("GET", "knowledge-model")
-    assert model["chat_enabled"] and model["has_api_key"] and "api_key" not in model
-    invalid = page.request.put(url + "/api/knowledge-model", data={"api_key": "must-not-echo"})
-    assert invalid.status == 422 and "must-not-echo" not in invalid.text()
-    page.get_by_role("button", name="模型配置").click()
-    expect(page.locator("#knowledge-model-key")).to_have_value("")
-    page.locator("#knowledge-model-url").fill("invalid")
-    page.get_by_role("button", name="保存配置").click()
-    expect(page.locator("#knowledge-model-error")).to_contain_text("请填写完整的模型 API 地址")
-    page.locator("#knowledge-model-url").fill(model["base_url"])
-    page.locator("#knowledge-model-key").fill("test-key")
-    page.get_by_role("button", name="保存配置").click()
-    expect(page.locator("#knowledge-model-dialog")).not_to_be_visible()
-    assert "api_key" not in call("GET", "knowledge-model")
-    assert Path(db.DB_PATH).with_name(".model-settings.json").is_file()
-    insecure = page.context.new_page()
-    insecure.add_init_script("Object.defineProperty(window, 'isSecureContext', {value: false})")
-    insecure.goto(url + "/#knowledge")
-    insecure.get_by_role("button", name="模型配置").click()
-    expect(insecure.locator("#knowledge-model-transport")).to_be_visible()
-    expect(insecure.locator("#knowledge-model-save")).to_be_disabled()
-    insecure.close()
-    call("PUT", "knowledge-model", {"base_url": "https://another.example/v1", "chat_model": "test-chat"}, 422)
+    assert model == {"chat_enabled": True, "embedding_enabled": True}
+    assert page.locator("#knowledge-model-status").text_content() == "聊天模型已启用"
+    assert page.locator('input[type="password"]').count() == 0
+    call("PUT", "knowledge-model", {"api_key": "must-not-echo"}, 405)
+
+    settings_file = config.MODEL_SETTINGS_FILE
+    config_data = {
+        "base_url": os.environ["RECORDER_AI_BASE_URL"],
+        "api_key": "test-key",
+        "chat_model": "test-chat",
+    }
+    settings_file.write_text("invalid JSON", encoding="utf-8")
+    assert call("GET", "knowledge-model") == {"chat_enabled": False, "embedding_enabled": False}
+    settings_file.write_text(json.dumps(config_data), encoding="utf-8")
+    assert call("GET", "knowledge-model") == {"chat_enabled": True, "embedding_enabled": False}
+    config_data["embedding_model"] = "test-embedding"
+    settings_file.write_text(json.dumps(config_data), encoding="utf-8")
+    assert call("GET", "knowledge-model") == model
     empty_answer = call("POST", f"knowledge-bases/{other}/ask", {"question": "你好"})
     assert empty_answer["answer"] == "你好，可以继续提问。" and not empty_answer["matches"]
     task_in = {"name": "语义测试", "anchor_home": PROFILE, "knowledge_base_id": 999}
@@ -223,7 +219,9 @@ if __name__ == "__main__":
                 "RECORDER_AI_API_KEY": "test-key",
                 "RECORDER_AI_CHAT_MODEL": "test-chat",
                 "RECORDER_AI_EMBEDDING_MODEL": "test-embedding",
-            }), isolated_service(Path(tmp)) as url, sync_playwright() as pw:
+            }), patch.object(config, "MODEL_SETTINGS_FILE", Path(tmp) / ".model-settings.json"), (
+                isolated_service(Path(tmp))
+            ) as url, sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=config.BROWSER_EXECUTABLE)
                 try:
                     context = browser.new_context(viewport={"width": 390, "height": 780})

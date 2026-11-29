@@ -9,10 +9,10 @@ import threading
 from hashlib import sha256
 from heapq import nlargest
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import config
 from app import db, transcription
 
 SEGMENT_SIZE = 450
@@ -144,23 +144,19 @@ def ingest():
 
 
 def model_settings():
-    try:
-        return json.loads(Path(db.DB_PATH).with_name(".model-settings.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {key: os.getenv("RECORDER_AI_" + key.upper(), "")
-                for key in ("base_url", "api_key", "chat_model", "embedding_model")}
-
-
-def save_model_settings(values):
-    path = Path(db.DB_PATH).with_name(".model-settings.json")
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
-        temporary = Path(output.name)
+    keys = ("base_url", "api_key", "chat_model", "embedding_model")
+    for path in (config.MODEL_SETTINGS_FILE, Path(db.DB_PATH).with_name(".model-settings.json")):
         try:
-            json.dump(values, output, ensure_ascii=False)
-            output.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+            values = json.loads(path.read_text(encoding="utf-8"))
+            settings = {key: values.get(key, "") for key in keys}
+            if not all(isinstance(value, str) for value in settings.values()):
+                raise ValueError
+            return {key: value.strip() for key, value in settings.items()}
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            return dict.fromkeys(keys, "")
+    return {key: os.getenv("RECORDER_AI_" + key.upper(), "") for key in keys}
 
 
 def model_name(kind, settings=None):

@@ -1626,22 +1626,10 @@ audio {
 #knowledge-create input {
   width: 100%;
 }
-#knowledge-status,
-#knowledge-model-error {
+#knowledge-status {
   margin: 0;
   color: var(--muted);
   font-size: 13px;
-}
-#knowledge-model-error {
-  color: #a63232;
-}
-#knowledge-model-transport {
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: 7px;
-  background: #fff4df;
-  color: #784b0e;
-  line-height: 1.5;
 }
 .knowledge-chat {
   display: grid;

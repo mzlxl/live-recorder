@@ -21,4 +21,7 @@ server.log
 
 # Compose 本地覆盖参数
 .env
+.env.*
+!.env.example
 .auth.json
+.model-settings.json
