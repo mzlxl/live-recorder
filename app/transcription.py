@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from opencc import OpenCC
@@ -51,7 +52,7 @@ def paragraphs(segments):
     return result
 
 
-def recognize(path, stopping):
+def recognize(path, stopping, check=None):
     path = Path(path or "")
     if not path.is_file():
         raise ValueError("录音文件缺失，请还原文件后重试")
@@ -73,10 +74,15 @@ def recognize(path, stopping):
             command, stdout=subprocess.DEVNULL, stderr=log, env=env
         ) as proc:
             while proc.poll() is None:
-                if stopping.wait(0.5):
+                try:
+                    if stopping.wait(0.5):
+                        raise InterruptedError
+                    if check:
+                        check()
+                except Exception:
                     proc.kill()
                     proc.wait()
-                    raise InterruptedError
+                    raise
             if proc.returncode:
                 log.seek(max(0, log.tell() - 600))
                 raise ValueError("Whisper 执行失败：" + log.read().decode("utf-8", "replace").strip())
@@ -88,30 +94,58 @@ def recognize(path, stopping):
 
 def process(job, model_file, stopping):
     rec_id = job["recording_id"]
+    attempt = job["attempt"]
+    start = last_progress = time.monotonic()
+    next_check = start
+    processed = job["processed"]
+    deadline = start + min(86400, max(1800, (job["duration"] or 0) * 4))
+
+    def check():
+        nonlocal next_check, processed, last_progress
+        now = time.monotonic()
+        if now < next_check:
+            return
+        next_check = now + 15
+        if not db.heartbeat(attempt):
+            raise InterruptedError
+        if now >= deadline:
+            raise TimeoutError("转写超过本次处理时限")
+        if model_file:
+            progress = db.get_transcript(rec_id)["processed"]
+            if progress != processed:
+                processed, last_progress = progress, now
+            elif now - last_progress >= 1200:
+                raise TimeoutError("转写连续 20 分钟没有新进度")
+
     try:
         if model_file:
             # 原生推理异常（例如 SIGSEGV）只结束子进程；SQLite 事务保留最后一个完整块。
-            command = [sys.executable, "-m", "app.whisper_cpp", db.DB_PATH, str(rec_id), model_file]
+            command = [sys.executable, "-m", "app.whisper_cpp", db.DB_PATH, str(rec_id), model_file, str(attempt)]
             with subprocess.Popen(command, cwd=config.BASE_DIR) as proc:
-                while proc.poll() is None:
-                    if stopping.wait(0.25) or executor.recording_requested.is_set():
+                try:
+                    while proc.poll() is None:
+                        if stopping.wait(0.25) or executor.recording_requested.is_set():
+                            raise InterruptedError
+                        check()
+                except Exception:
+                    if proc.poll() is None:
                         proc.terminate()
                         try:
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             proc.kill()
                             proc.wait()
-                        raise InterruptedError
+                    raise
                 if proc.returncode:
                     raise RuntimeError(f"量化转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
         else:
-            result = recognize(job["file_path"], stopping)
-            db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False))
+            result = recognize(job["file_path"], stopping, check)
+            db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
     except InterruptedError:
-        db.set_transcript_result(rec_id, "queued")
+        db.set_transcript_result(rec_id, "queued", attempt=attempt)
     except Exception as exc:
         logging.exception("录音 %s 转写失败", rec_id)
-        db.set_transcript_result(rec_id, "failed", error=str(exc))
+        db.set_transcript_result(rec_id, "failed", error=str(exc), attempt=attempt)
 
 
 def run(stopping):

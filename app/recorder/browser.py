@@ -6,6 +6,7 @@
 转成 m4a(AAC)。不下载/解析直播流，完全走浏览器正常播放链路。
 """
 import base64
+import logging
 import os
 import re
 import subprocess
@@ -90,22 +91,81 @@ _RESUME_JS = """() => {
     return c.rec.state;
 }"""
 
-_STOP_JS = """async () => {
+_STOP_JS = """() => {
     const c = window.__lrCapture;
-    if (!c) return {stopped: false};
-    if (c.rec.state !== 'inactive') {
-        await new Promise((resolve) => {
-            c.rec.onstop = resolve;
-            c.rec.stop();
-        });
+    if (!c) return true;
+    if (!c.stopping) {
+        c.stopping = (async () => {
+            if (c.rec.state !== 'inactive') {
+                await new Promise((resolve) => {
+                    c.rec.onstop = resolve;
+                    c.rec.stop();
+                });
+            }
+            try {
+                await c.drained();
+            } finally {
+                clearInterval(c.scan);
+                c.observer.disconnect();
+                try {
+                    await c.ctx.close();
+                } finally {
+                    window.__lrCapture = null;
+                }
+            }
+        })();
+        c.stopping.catch(() => {});
     }
-    await c.drained();
-    clearInterval(c.scan);
-    c.observer.disconnect();
-    await c.ctx.close();
-    window.__lrCapture = null;
-    return {stopped: true};
+    return window.__lrCapture === null;
 }"""
+
+
+def convert_audio(ffmpeg_bin, raw_path, out_path, timeout, heartbeat=None):
+    temporary = f"{out_path}.{uuid.uuid4().hex}.m4a"
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-nostats", "-i", raw_path, "-vn",
+           "-af", "volumedetect", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", temporary]
+    deadline = time.monotonic() + timeout
+    try:
+        with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, errors="replace") as proc:
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("音频转码超过本次处理时限")
+                    if heartbeat:
+                        heartbeat()
+                    try:
+                        _, stderr = proc.communicate(timeout=min(15, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except Exception:
+                proc.kill()
+                proc.communicate()
+                raise
+        if proc.returncode != 0:
+            raise ValueError((stderr or "ffmpeg 转码失败").strip()[-300:])
+        peak = re.search(r"max_volume: ([-.0-9]+) dB", stderr)
+        if peak and float(peak[1]) <= -90:
+            raise ValueError("采集到的音轨全程静音，请检查直播间声音或配置系统音频设备")
+        duration = audio_duration(ffmpeg_bin, temporary)
+        if heartbeat:
+            heartbeat()
+        os.replace(temporary, out_path)
+        return duration
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def audio_duration(ffmpeg_bin, path):
+    metadata = subprocess.run([ffmpeg_bin, "-hide_banner", "-i", path],
+                              capture_output=True, text=True, errors="replace", timeout=15)
+    clock = re.search(r"Duration: (\d+):(\d+):([\d.]+)", metadata.stderr)
+    if not clock or "Audio:" not in metadata.stderr or not os.path.getsize(path):
+        raise ValueError("文件缺少可读取的音频时长或音轨")
+    return round(int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3]))
 
 
 class _NoopStdin:
@@ -121,15 +181,21 @@ class BrowserAudioCapture:
 
     is_browser_capture = True
 
-    def __init__(self, page, ffmpeg_bin, out_path):
+    def __init__(self, page, ffmpeg_bin, out_path, raw_path=None):
         self.page = page
         self.ffmpeg_bin = ffmpeg_bin
         self.out_path = out_path
         self.stdin = _NoopStdin()
         self.pid = -1
         self._binding = "__lrChunk_" + uuid.uuid4().hex
-        fd, self.raw_path = tempfile.mkstemp(prefix="live_recorder_", suffix=".webm")
-        os.close(fd)
+        self._persistent = raw_path is not None
+        if raw_path is None:
+            fd, raw_path = tempfile.mkstemp(prefix="live_recorder_", suffix=".webm")
+            os.close(fd)
+        self.raw_path = raw_path
+        self.save_heartbeat = None
+        self.on_flushed = None
+        self.saved_duration = None
         self._raw = open(self.raw_path, "wb")
         self._started_at = time.monotonic()
         self._done = False
@@ -139,7 +205,7 @@ class BrowserAudioCapture:
         self._paused = False
 
     def _on_chunk(self, _source, data_b64):
-        if not data_b64:
+        if not data_b64 or self._raw.closed:
             return
         try:
             data = base64.b64decode(data_b64)
@@ -192,42 +258,29 @@ class BrowserAudioCapture:
         if self._done:
             return
         self._done = True
+        started = time.monotonic()
         try:
-            self.page.evaluate(_STOP_JS)
-        except Exception as e:
+            self.page.wait_for_function(_STOP_JS, timeout=10000)
+        except Exception as exc:
             if not allow_error:
-                self._error = f"停止浏览器采集失败: {e}"
+                self._error = f"停止浏览器采集失败: {exc}"
+        self._raw.close()
+        if self.on_flushed:
+            self.on_flushed()
+        logging.getLogger("uvicorn.error").info("浏览器音频分片收尾耗时 %.2fs", time.monotonic() - started)
         try:
-            self._raw.close()
-        except Exception:
-            pass
-        raw_size = os.path.getsize(self.raw_path) if os.path.exists(self.raw_path) else 0
-        if raw_size == 0:
-            self._returncode = 1
-            self._error = self._error or "浏览器未采集到音频数据（页面可能没有播放中的视频/音频）"
-            os.remove(self.raw_path)
-            return
-        cmd = [
-            self.ffmpeg_bin, "-y", "-hide_banner", "-nostats",
-            "-i", self.raw_path, "-vn", "-af", "volumedetect", "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart", self.out_path,
-        ]
-        try:
-            timeout = max(180, time.monotonic() - self._started_at)
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
-            if r.returncode != 0:
-                raise RuntimeError((r.stderr or "ffmpeg 转码失败").strip()[-300:])
-            if not os.path.exists(self.out_path) or os.path.getsize(self.out_path) == 0:
-                raise RuntimeError("转码后产物为空")
-            peak = re.search(r"max_volume: ([-.0-9]+) dB", r.stderr)
-            if peak and float(peak[1]) <= -90:
-                raise RuntimeError("采集到的音轨全程静音，请检查直播间声音或配置系统音频设备")
+            if not os.path.getsize(self.raw_path):
+                raise ValueError("浏览器未采集到音频数据（页面可能没有播放中的视频/音频）")
+            started = time.monotonic()
+            self.saved_duration = convert_audio(
+                self.ffmpeg_bin, self.raw_path, self.out_path,
+                min(14400, max(180, started - self._started_at)), self.save_heartbeat,
+            )
+            logging.getLogger("uvicorn.error").info("浏览器音频转码耗时 %.2fs", time.monotonic() - started)
             self._returncode = 0
-        except Exception as e:
+        except Exception as exc:
             self._returncode = 1
-            self._error = self._error or str(e)
+            self._error = str(exc)
         finally:
-            try:
+            if not self._persistent and os.path.exists(self.raw_path):
                 os.remove(self.raw_path)
-            except OSError:
-                pass

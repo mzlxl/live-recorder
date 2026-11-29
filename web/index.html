@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=knowledge-model-file" />
+    <link rel="stylesheet" href="style.css?v=processing-stages" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -333,6 +333,13 @@
       </header>
       <div id="reader-home">
         <div class="reading" id="reader-content">
+          <section class="processing-panel" aria-label="录音处理进度">
+            <div id="processing-stages"></div>
+            <details id="processing-history" hidden>
+              <summary>处理记录</summary>
+              <div id="processing-history-list"></div>
+            </details>
+          </section>
           <div class="audio-panel" id="audio-panel">
             <div class="player-head">
               <strong>录音回听</strong>
@@ -401,6 +408,6 @@
     <script src="controls.js?v=workspace-cleanup"></script>
     <script src="library.js?v=scheduled-cleanup"></script>
     <script src="knowledge.js?v=7"></script>
-    <script src="app.js?v=knowledge-chat"></script>
+    <script src="app.js?v=processing-stages"></script>
   </body>
 </html>

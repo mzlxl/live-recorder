@@ -54,7 +54,7 @@ class DouyinPlatform(BasePlatform):
 
     def live_still_on(self, page) -> bool:
         try:
-            body = page.evaluate("document.body.innerText")
+            body = page.locator("body").inner_text(timeout=5000)
         except Exception:
             return True  # 读不到就继续，避免误停
         for kw in self.LIVE_END_KEYWORDS:

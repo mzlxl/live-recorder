@@ -1,0 +1,167 @@
+"""验证录音处理的限次补偿、失联标记、归档限制和音频重封装。"""
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import config
+from app import cleanup, db, executor, knowledge, processing
+from app.recorder import detect_ffmpeg
+from verify_recording import probe_audio
+
+
+class ProcessingTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.audio = root / "recordings"
+        self.raw = root / "capture_raw"
+        self.audio.mkdir()
+        self.raw.mkdir()
+        for replacement in (
+            patch.object(config, "STORAGE_DIR", str(self.audio)),
+            patch.object(db, "DB_PATH", str(root / "test.db")),
+            patch.object(knowledge, "model_settings", return_value={
+                "base_url": "https://example.invalid/v1", "api_key": "synthetic",
+                "chat_model": "synthetic", "embedding_model": "",
+            }),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        db.init_db()
+        knowledge.init()
+        self.base = knowledge.create_base("验收")
+        self.task = db.create_task("验收", "https://www.douyin.com/user/test", knowledge_base_id=self.base)
+        self.now = datetime(2026, 11, 29, 2, tzinfo=processing.BEIJING)
+
+    def failed_transcript(self, when):
+        rec_id = db.create_recording(self.task)
+        audio = self.audio / f"{rec_id}.m4a"
+        audio.write_bytes(b"fixture")
+        db.finish_recording(rec_id, str(audio), 30, audio.stat().st_size)
+        with db._conn() as conn:
+            conn.execute("UPDATE recordings SET end_time=? WHERE id=?", (processing.local_text(when), rec_id))
+            conn.execute("UPDATE transcripts SET status='failed',error='验收错误' WHERE recording_id=?", (rec_id,))
+        return rec_id
+
+    def test_nightly_window_isolation_and_cap(self):
+        floor, ceiling = processing.recovery_window(self.now)
+        first = self.failed_transcript(self.now - timedelta(days=2, hours=2))
+        second = self.failed_transcript(self.now - timedelta(days=3, hours=2))
+        today = self.failed_transcript(self.now - timedelta(hours=2))
+        too_old = self.failed_transcript(self.now - timedelta(days=3, hours=2, seconds=1))
+        retry = processing.retry
+
+        def unavailable(rec_id, *args, **kwargs):
+            if rec_id == second:
+                raise sqlite3.OperationalError("验收注入")
+            return retry(rec_id, *args, **kwargs)
+
+        with patch.object(processing, "retry", side_effect=unavailable), patch.object(db, "now_str", return_value=ceiling):
+            with self.assertLogs(level="ERROR"):
+                self.assertEqual(processing.nightly_retries(self.now), 1)
+            with self.assertLogs(level="ERROR"):
+                self.assertEqual(processing.nightly_retries(self.now), 0)
+        self.assertEqual(db.get_transcript(first)["status"], "queued")
+        for rec_id in (second, today, too_old):
+            self.assertEqual(db.get_transcript(rec_id)["status"], "failed")
+        self.assertEqual(db.get_recording(second)["end_time"], floor)
+        with db._conn() as conn:
+            conn.execute("UPDATE transcripts SET status='failed' WHERE recording_id=?", (first,))
+            conn.execute("UPDATE processing_attempts SET status='failed' WHERE recording_id=?", (first,))
+            for suffix in ("00:01:00", "00:02:00"):
+                conn.execute("""INSERT INTO processing_attempts(recording_id,stage,trigger,status,queued_at)
+                                VALUES(?,'transcript','auto','failed',?)""", (first, ceiling[:11] + suffix))
+        self.assertFalse(processing.retry(first, "transcript", trigger="auto", now=self.now))
+        self.assertTrue(processing.retry(first, "transcript"))
+
+    def test_expired_attempt_cannot_publish_and_active_is_kept(self):
+        healthy = self.failed_transcript(self.now - timedelta(days=1))
+        stuck = self.failed_transcript(self.now - timedelta(days=1))
+        self.assertTrue(processing.retry(healthy, "transcript"))
+        self.assertTrue(processing.retry(stuck, "transcript"))
+        now = datetime.now(processing.BEIJING)
+        live = db.claim_transcript()
+        dead = db.claim_transcript()
+        with db._conn() as conn:
+            conn.execute("UPDATE processing_attempts SET heartbeat_at=? WHERE id=?",
+                         (processing.local_text(now - timedelta(minutes=6)), dead["attempt"]))
+        self.assertEqual(processing.expire_attempts(now), 1)
+        self.assertEqual(db.get_transcript(healthy)["status"], "running")
+        self.assertEqual(db.get_transcript(stuck)["status"], "failed")
+        self.assertTrue(processing.retry(stuck, "transcript"))
+        newer = db.claim_transcript()
+        self.assertFalse(db.checkpoint(stuck, 2, "[]", attempt=dead["attempt"]))
+        db.set_transcript_result(stuck, "completed", "[]", attempt=dead["attempt"])
+        self.assertEqual(db.get_transcript(stuck)["status"], "running")
+        db.set_transcript_result(stuck, "completed", "[]", attempt=newer["attempt"])
+        db.set_transcript_result(healthy, "completed", "[]", attempt=live["attempt"])
+        self.assertEqual(db.get_transcript(stuck)["status"], "completed")
+
+    def test_archived_record_cannot_retry_failed_knowledge(self):
+        rec_id = self.failed_transcript(self.now - timedelta(days=1))
+        self.assertTrue(processing.retry(rec_id, "transcript"))
+        job = db.claim_transcript()
+        db.set_transcript_result(rec_id, "completed", '[[{"start":0,"end":1,"text":"验收文稿"}]]', attempt=job["attempt"])
+        self.assertTrue(knowledge.ingest())
+        with db._conn() as conn:
+            conn.execute("UPDATE knowledge_sources SET status='failed',error='验收错误' WHERE recording_id=?", (rec_id,))
+        cleanup.remove(rec_id, keep_transcript=True)
+        self.assertEqual(db.get_recording(rec_id)["status"], "transcript_only")
+        self.assertFalse(processing.retry(rec_id, "knowledge"))
+        self.assertFalse(processing.retry(rec_id, "transcript"))
+        self.assertFalse(processing.attach([db.get_recording(rec_id)], detail=True)[0]["processing"]["knowledge"]["can_retry"])
+
+    def test_old_stuck_knowledge_is_failed_without_auto_retry(self):
+        now = datetime.now(processing.BEIJING)
+        rec_id = self.failed_transcript(now - timedelta(days=5))
+        self.assertTrue(processing.retry(rec_id, "transcript"))
+        job = db.claim_transcript()
+        db.set_transcript_result(rec_id, "completed", '[[{"start":0,"end":1,"text":"验收文稿"}]]', attempt=job["attempt"])
+        self.assertTrue(knowledge.ingest())
+        with db._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            attempt = db.begin_attempt(conn, rec_id, "knowledge")
+            conn.execute("UPDATE processing_attempts SET heartbeat_at=? WHERE id=?",
+                         (processing.local_text(now - timedelta(minutes=6)), attempt))
+        self.assertEqual(processing.expire_attempts(now), 1)
+        self.assertEqual(processing.nightly_retries(now), 0)
+        stage = processing.attach([db.get_recording(rec_id)])[0]["processing"]["knowledge"]
+        self.assertEqual(stage["status"], "failed")
+        self.assertTrue(stage["auto_exhausted"])
+        self.assertTrue(stage["can_retry"])
+
+    def test_stop_acknowledgement_is_visible_before_save(self):
+        rec_id = db.create_recording(self.task)
+        with patch.dict(executor._run_state, {self.task: {"rec_id": rec_id, "stop": False, "paused": False}}):
+            self.assertTrue(executor.stop_task(self.task))
+            stages = processing.attach([db.get_recording(rec_id)])[0]["processing"]
+        self.assertEqual(stages["save"]["status"], "stopping")
+        self.assertFalse(stages["save"]["can_retry"])
+
+    def test_failed_save_retries_with_real_audio(self):
+        ffmpeg = detect_ffmpeg()
+        self.assertIsNotNone(ffmpeg)
+        rec_id = db.create_recording(self.task)
+        source = self.raw / "fixture.webm"
+        target = self.audio / "fixture.m4a"
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                        "-i", "sine=frequency=440:duration=2", str(source)], check=True, timeout=15)
+        with db._conn() as conn:
+            conn.execute("UPDATE recordings SET raw_path=? WHERE id=?", (str(source), rec_id))
+        db.finish_recording(rec_id, str(target), 2, 0, "failed", "验收失败")
+        self.assertTrue(processing.retry(rec_id, "save"))
+        self.assertFalse(processing.retry(rec_id, "save"))
+        self.assertTrue(processing.save_retry())
+        self.assertEqual(db.get_recording(rec_id)["status"], "completed")
+        self.assertEqual(db.get_transcript(rec_id)["status"], "queued")
+        self.assertFalse(source.exists())
+        self.assertGreaterEqual(probe_audio(ffmpeg, target)["duration"], 1.9)
+
+
+if __name__ == "__main__":
+    unittest.main()

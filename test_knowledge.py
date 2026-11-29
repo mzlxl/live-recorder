@@ -233,8 +233,22 @@ def verify(page, url):
         assert search(1, "新增候选")[0]["recording_id"] == failed
     finally:
         ModelStub.fail_embedding = ModelStub.fail_chat = False
-    call("POST", f"knowledge-bases/1/sources/{failed}/retry")
+    page.goto(url + "/#recordings")
+    page.locator(f'[data-action="read"][data-id="{failed}"]').click()
+    expect(page.locator("#processing-stages")).to_contain_text("沉淀失败")
+    page.get_by_role("button", name="重试沉淀").click()
     wait_for_source(call, 1, failed, lambda item: item["status"] == "completed")
+    expect(page.locator("#processing-stages")).to_contain_text("已沉淀")
+
+    asr, _ = add_record(task, transcript=False)
+    with db._conn() as conn:
+        conn.execute("INSERT INTO transcripts(recording_id,status,error) VALUES(?,'failed','合成转写错误')", (asr,))
+    page.goto(url + "/#tasks")
+    expect(page.locator("#processing-stages")).to_contain_text("合成转写错误")
+    with patch.object(db, "claim_transcript", return_value=None):
+        page.get_by_role("button", name="重试转写").click()
+        expect(page.locator("#processing-stages")).to_contain_text("等待转写")
+        call("POST", f"recordings/{asr}/processing/transcript/retry", status=409)
 
     page.goto(url + "/#knowledge")
     for width in (320, 390, 1440):
@@ -282,6 +296,8 @@ def verify(page, url):
         assert call("POST", "knowledge-bases/1/ask", {"question": "修订正文"})["error"]
     call("DELETE", f"recordings/{first}?keep_transcript=true")
     assert call("GET", f"recordings/{first}")["file_url"] is None
+    for stage in ("save", "transcript", "knowledge"):
+        call("POST", f"recordings/{first}/processing/{stage}/retry", status=409)
     assert search(1, "修订正文")
     call("DELETE", f"recordings/{first}")
     assert all(item["recording_id"] != first for item in search(1, "修订正文"))

@@ -57,7 +57,7 @@ def decode(path, model_file, processed):
             if proc.poll() is None:
                 proc.kill()
 
-def recognize(db_path, rec_id, model_file):
+def recognize(db_path, rec_id, model_file, attempt=None):
     from app import db
     from app.transcription import paragraphs
 
@@ -70,15 +70,15 @@ def recognize(db_path, rec_id, model_file):
     try:
         for segments, processed in decode(record["file_path"], model_file, state["processed"]):
             result.extend(paragraphs(segments))
-            if not db.checkpoint(rec_id, processed, json.dumps(result, ensure_ascii=False)):
+            if not db.checkpoint(rec_id, processed, json.dumps(result, ensure_ascii=False), attempt=attempt):
                 return
-        db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False))
+        db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
     except ModuleNotFoundError as exc:
-        db.set_transcript_result(rec_id, "failed", error=f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试")
+        db.set_transcript_result(rec_id, "failed", error=f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试", attempt=attempt)
     except Exception as exc:
         logging.exception("录音 %s 轻量转写失败", rec_id)
-        db.set_transcript_result(rec_id, "failed", error=str(exc))
+        db.set_transcript_result(rec_id, "failed", error=str(exc), attempt=attempt)
 
 
 if __name__ == "__main__":
-    recognize(sys.argv[1], int(sys.argv[2]), sys.argv[3])
+    recognize(sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else None)

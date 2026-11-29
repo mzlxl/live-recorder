@@ -47,8 +47,11 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
             )
             if row["status"] == "transcript_only" or not row["end_time"] or row["end_time"] >= cutoff:
                 raise ValueError("不在清理范围内")
-        if row["status"] == "recording":
-            raise ValueError("正在录制")
+        if row["status"] in ("recording", "stopping", "saving"):
+            raise ValueError("录音尚未保存")
+        if conn.execute("SELECT 1 FROM processing_attempts WHERE recording_id=? AND status='running'",
+                        (rec_id,)).fetchone():
+            raise ValueError("后台处理尚未结束")
         if row["transcript_status"] == "running" or (scheduled and row["transcript_status"] == "queued"):
             raise ValueError("转写任务尚未结束")
         if keep_transcript:
@@ -61,6 +64,8 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
                             WHERE id=?""",
                 (rec_id,),
             )
+            conn.execute("""UPDATE processing_attempts SET status='interrupted',ended_at=?,error='录音已归档'
+                            WHERE recording_id=? AND status='queued'""", (db.now_str(), rec_id))
         else:
             conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
         if row["file_path"]:
@@ -75,6 +80,13 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
                     path.unlink(missing_ok=True)
                 except OSError as exc:
                     raise ValueError("无法删除音频，请检查文件占用或目录权限") from exc
+        if row["raw_path"]:
+            raw = Path(row["raw_path"])
+            if raw.resolve().is_relative_to(Path(config.STORAGE_DIR).resolve().parent / "capture_raw"):
+                try:
+                    raw.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise ValueError("无法清理原始音频") from exc
 
 
 def remove_many(ids, keep_transcript=False, scheduled=None):

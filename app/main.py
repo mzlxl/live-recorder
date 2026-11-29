@@ -35,7 +35,7 @@ def validate_interval(value):
     return value
 
 import config
-from app import auth, cleanup, db, executor, fsutils, knowledge, transcription
+from app import auth, cleanup, db, executor, fsutils, knowledge, processing, transcription
 from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
@@ -51,16 +51,23 @@ async def lifespan(app: FastAPI):
     knowledge.init()
     reload_jobs()
     reload_cleanup_job()
+    scheduler.add_job(processing.nightly_retries, "cron", hour=2, minute=0, id="processing_retries",
+                      replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300)
+    scheduler.add_job(processing.expire_attempts, "interval", minutes=1, id="processing_watchdog",
+                      replace_existing=True, coalesce=True, max_instances=1)
     scheduler.start()
     stopping, worker = transcription.start()
     knowledge_stopping, knowledge_worker = knowledge.start()
+    save_stopping, save_worker = processing.start()
     try:
         yield
     finally:
         stopping.set()
         knowledge_stopping.set()
+        save_stopping.set()
         worker.join()
         knowledge_worker.join()
+        save_worker.join()
         scheduler.shutdown()
 
 
@@ -245,6 +252,7 @@ def api_tasks():
         t["running"] = executor.is_running(t["id"])
         t["paused"] = executor.is_paused(t["id"])
         t["capturing"] = executor.is_capturing(t["id"])
+        t["stopping"] = bool(executor.stopping_recording(t["id"]))
         t["last_result"] = executor.last_result.get(t["id"], "")
     return tasks
 
@@ -357,7 +365,7 @@ def with_file_info(rec):
 
 @app.get("/api/recordings")
 def api_recordings(task_id: Optional[int] = None):
-    return [with_file_info(r) for r in db.list_recordings(task_id)]
+    return processing.attach([with_file_info(r) for r in db.list_recordings(task_id)])
 
 
 @app.get("/api/recordings/{rec_id}")
@@ -366,7 +374,16 @@ def api_recording(rec_id: int):
     if not rec:
         raise HTTPException(404, "录音不存在")
     task = db.get_task(rec["task_id"])
-    return with_file_info({**rec, "task_name": task["name"] if task else ""})
+    return processing.attach([with_file_info({**rec, "task_name": task["name"] if task else ""})], detail=True)[0]
+
+
+@app.post("/api/recordings/{rec_id}/processing/{stage}/retry")
+def api_retry_processing(rec_id: int, stage: str):
+    if not db.get_recording(rec_id):
+        raise HTTPException(404, "录音不存在")
+    if not processing.retry(rec_id, stage):
+        raise HTTPException(409, "该阶段当前无法重试，归档、运行中或原始文件缺失的录音不可重试")
+    return {"ok": True}
 
 
 class KnowledgeBaseIn(BaseModel):
@@ -439,7 +456,7 @@ def api_knowledge_sources(base_id: int):
 @app.post("/api/knowledge-bases/{base_id}/sources/{rec_id}/retry")
 def api_retry_knowledge_source(base_id: int, rec_id: int):
     require_knowledge_base(base_id)
-    if not knowledge.retry(base_id, rec_id):
+    if not processing.retry(rec_id, "knowledge", base_id=base_id):
         raise HTTPException(409, "没有可重试的整理任务")
     return {"ok": True}
 
@@ -490,7 +507,10 @@ def api_request_transcript(rec_id: int):
         raise HTTPException(404, "录音不存在")
     if rec["status"] != "completed" or not with_file_info(rec)["file_exists"]:
         raise HTTPException(409, "需要已完成且文件可用的录音")
-    db.request_transcript(rec_id)
+    if db.get_transcript(rec_id)["status"] == "unavailable" and db.request_transcript(rec_id):
+        return {"ok": True}
+    if not processing.retry(rec_id, "transcript"):
+        raise HTTPException(409, "只有失败的转写可以重试")
     return {"ok": True}
 
 
@@ -514,9 +534,10 @@ def api_dashboard():
     for t in running:
         t["paused"] = executor.is_paused(t["id"])
         t["capturing"] = executor.is_capturing(t["id"])
+        t["stopping"] = bool(executor.stopping_recording(t["id"]))
         t["last_result"] = executor.last_result.get(t["id"], "")
     stats["running_tasks"] = running
-    stats["recent"] = [with_file_info(r) for r in stats["recent"]]
+    stats["recent"] = processing.attach([with_file_info(r) for r in stats["recent"]])
     return stats
 
 

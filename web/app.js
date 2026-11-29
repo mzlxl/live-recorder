@@ -172,14 +172,21 @@ function identity(iconName, title, sub) {
 }
 function recordingLabel(r) {
   if (isTranscriptOnly(r)) return "仅保留文稿";
+  const stages = r.processing;
+  if (stages) {
+    if (stages.save.status !== "completed") return stageStatus("save", stages.save);
+    if (stages.transcript.status !== "completed") return stageStatus("transcript", stages.transcript);
+    return stageStatus("knowledge", stages.knowledge);
+  }
   if (r.status === "completed") return transcriptStates[r.transcript_status || "unavailable"];
   return r.status === "failed" ? "录制失败" : "录制中";
 }
 function recRow(r) {
   const st = r.transcript_status || "unavailable";
-  const tone = [r.status, st].includes("failed")
+  const phases = Object.values(r.processing || {}).map((stage) => stage.status);
+  const tone = [r.status, st, ...phases].includes("failed")
     ? "failed"
-    : ["queued", "running"].includes(st) || r.status === "recording"
+    : [r.status, st, ...phases].some((status) => ["queued", "running", "recording", "stopping", "saving"].includes(status))
       ? "busy"
       : "";
   return (
@@ -205,6 +212,7 @@ function freq(t) {
 }
 function taskStatus(t) {
   if (!t.running) return t.enabled ? "已启用" : "已停用";
+  if (t.stopping) return "停止或保存中";
   if (!t.capturing) return "检查开播中";
   return t.paused ? "已暂停" : "录制中";
 }
@@ -261,7 +269,9 @@ function renderWorkspace() {
   $("#task-result").hidden = t.running || !t.last_result;
   $("#task-result").textContent = t.last_result ? "最近检查 · " + t.last_result : "";
   const controls = t.running
-    ? t.capturing
+    ? t.stopping
+      ? badge("正在停止或保存", "busy")
+      : t.capturing
       ? action(t.paused ? "resume" : "pause", t.paused ? "恢复" : "暂停", t.id) +
         action("stop", "停止", t.id)
       : badge("正在检查开播", "busy")
@@ -299,8 +309,9 @@ function renderWorkspace() {
     reading.file_url !== record.file_url
   ) {
     openReader(record, true);
-  } else if (record.transcript_status && readerState !== record.transcript_status) {
-    loadTranscript();
+  } else {
+    updateProcessing(record);
+    if (record.transcript_status && readerState !== record.transcript_status) loadTranscript();
   }
 }
 async function refresh() {
@@ -341,7 +352,7 @@ async function refresh() {
                 (t) =>
                   esc(t.name) +
                   "<small>" +
-                  (t.capturing ? (t.paused ? "已暂停" : "正在录制") : "正在检查开播状态") +
+                  (t.stopping ? "正在停止或保存" : t.capturing ? (t.paused ? "已暂停" : "正在录制") : "正在检查开播状态") +
                   "</small>",
               )
               .join("")
@@ -384,6 +395,7 @@ async function refresh() {
       const latest = records.find((r) => r.id === reading.id);
       if (latest && (latest.status !== reading.status || latest.file_url !== reading.file_url))
         openReader(latest);
+      else if (latest) updateProcessing(latest);
       else if (!latest && tab === "recordings" && $("#reader").open) $("#reader").close();
     }
     $("#load-error").hidden = true;
@@ -605,7 +617,7 @@ function clearReader() {
 }
 function renderFileActions(r) {
   let deletion = "";
-  if (r.status !== "recording") {
+  if (!["recording", "stopping", "saving"].includes(r.processing?.save.status || r.status)) {
     deletion = isTranscriptOnly(r)
       ? action("delete-rec", "删除文稿", r.id, "danger")
       : action("delete-audio", "仅删音频，保留文稿", r.id) + action("delete-rec", "删除录音", r.id, "danger");
@@ -639,6 +651,8 @@ function openReader(r, inline = false, start = null) {
   readerState = null;
   $("#reader-title").textContent = r.task_name || "任务 #" + r.task_id;
   renderRecordMeta(r);
+  renderProcessing(r);
+  loadProcessingHistory(r);
   $("#audio-panel").hidden = !r.file_url;
   if (r.file_url) audio.src = r.file_url;
   renderFileActions(r);
@@ -651,6 +665,64 @@ function openReader(r, inline = false, start = null) {
   $("#transcript-body").replaceChildren();
   if (!inline && !$("#reader").open) $("#reader").showModal();
   if (r.status === "completed" || isTranscriptOnly(r)) loadTranscript();
+}
+const processingLabels = {
+  save: ["录音保存", { recording: "录制中", stopping: "正在停止录制", saving: "已停止采集，正在保存",
+    queued: "等待重新保存", running: "正在重新保存", completed: "已保存", failed: "保存失败" }, "重试保存"],
+  transcript: ["转文字", { waiting: "等待音频", queued: "等待转写", running: "转写中",
+    completed: "文稿已就绪", failed: "转写失败" }, "重试转写"],
+  knowledge: ["知识沉淀", { unlinked: "未关联知识库", waiting: "等待文稿", queued: "待沉淀",
+    running: "沉淀中", completed: "已沉淀", failed: "沉淀失败", empty: "没有可沉淀的文稿",
+    unconfigured: "等待模型配置" }, "重试沉淀"],
+};
+function stageStatus(stage, state) {
+  const title = processingLabels[stage][1][state.status] || state.status;
+  return state.auto_exhausted ? title + " · 自动重试已结束" : title;
+}
+function renderProcessing(r) {
+  const stages = r.processing || {};
+  updateHTML("#processing-stages", Object.entries(stages).map(([name, state]) => {
+    const [label, , retry] = processingLabels[name];
+    const attempt = state.last_attempt;
+    const stamp = attempt?.started_at || attempt?.queued_at;
+    return '<div class="processing-stage"><div><strong>' + label + '</strong><span>' +
+      esc(stageStatus(name, state)) + '</span></div>' +
+      (stamp ? '<small>最近尝试 · ' + esc(stamp) + '</small>' : '') +
+      (state.next_auto_at ? '<small>下次自动补偿 · ' + esc(state.next_auto_at) + '</small>' : '') +
+      (state.error ? '<small class="processing-error">' + esc(state.error) + '</small>' : '') +
+      (state.can_retry ? action("retry-stage-" + name, retry, r.id) : '') + '</div>';
+  }).join("") + (isTranscriptOnly(r) ? '<p class="meta">录音已归档，保留文稿供查阅。</p>' : ''));
+}
+async function loadProcessingHistory(r) {
+  if (r.id !== Number($("#processing-history").dataset.recording)) {
+    $("#processing-history").hidden = true;
+    $("#processing-history").open = false;
+    $("#processing-history").dataset.recording = r.id;
+  }
+  try {
+    const detail = await api("recordings/" + r.id);
+    if (reading?.id !== r.id) return;
+    renderProcessing(detail);
+    const labels = { initial: "初次执行", auto: "自动补偿", manual: "手动重试" };
+    const states = { running: "处理中", queued: "排队中", completed: "完成", failed: "失败", interrupted: "中断" };
+    const history = detail.processing_history || [];
+    $("#processing-history").hidden = !history.length;
+    updateHTML("#processing-history-list", history.map((item) =>
+      '<p>' + [processingLabels[item.stage]?.[0], labels[item.trigger], states[item.status],
+        item.started_at || item.queued_at, item.ended_at, item.error].filter(Boolean).map(esc).join(" · ") + '</p>'
+    ).join(""));
+  } catch (e) {
+    if (reading?.id === r.id) {
+      $("#processing-history").hidden = false;
+      $("#processing-history-list").textContent = e.message;
+    }
+  }
+}
+function updateProcessing(latest) {
+  const changed = JSON.stringify(latest.processing) !== JSON.stringify(reading.processing);
+  reading.processing = latest.processing;
+  renderProcessing(reading);
+  if (changed && $("#processing-history").open) loadProcessingHistory(reading);
 }
 function renderRecordMeta(r, transcript = r) {
   $("#record-meta").textContent = [
@@ -741,8 +813,8 @@ async function loadTranscript() {
       }
     } else {
       $("#transcript-body").innerHTML =
-        ["unavailable", "failed"].includes(data.status) && rec.file_exists
-          ? action("retry", data.status === "failed" ? "重试转写" : "生成文稿", rec.id)
+        data.status === "unavailable" && rec.file_exists
+          ? action("retry", "生成文稿", rec.id)
           : "";
     }
   } catch (e) {
@@ -899,6 +971,16 @@ async function operate(name, id) {
     await loadTranscript();
     return refresh();
   }
+  if (name.startsWith("retry-stage-")) {
+    const stage = name.slice("retry-stage-".length);
+    await api("recordings/" + id + "/processing/" + stage + "/retry", "POST");
+    notify("已加入重试队列");
+    if (reading?.id === id) {
+      loadProcessingHistory(reading);
+      if (stage === "transcript") loadTranscript();
+    }
+    return refresh();
+  }
   if (name === "delete-task")
     return confirmAction(
       "删除任务",
@@ -933,9 +1015,12 @@ async function operate(name, id) {
     );
   }
   if (name === "stop")
-    return confirmAction("停止录制", "保存已录音频后，系统会自动开始转写。", () =>
-      api("tasks/" + id + "/stop", "POST"),
-    );
+    return confirmAction("停止录制", "保存已录音频后，系统会自动开始转写。", async () => {
+      await api("tasks/" + id + "/stop", "POST");
+      t.stopping = true;
+      renderWorkspace();
+      notify("已收到停止请求，正在保存录音");
+    });
   if (name === "toggle") await api("tasks/" + id, "PUT", { enabled: !t.enabled });
   else {
     const result = await api("tasks/" + id + "/" + name, "POST");

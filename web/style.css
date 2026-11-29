@@ -1810,3 +1810,35 @@ audio {
     grid-column: 1 / -1;
   }
 }
+
+.processing-panel {
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+#processing-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+  gap: 10px;
+}
+.processing-stage {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+.processing-stage div {
+  display: grid;
+  gap: 4px;
+}
+.processing-stage span, .processing-stage small, #processing-history {
+  color: var(--muted);
+}
+.processing-stage .processing-error {
+  color: #a63232;
+}
+.processing-stage button {
+  justify-self: start;
+}
+#processing-history {
+  margin-top: 8px;
+}

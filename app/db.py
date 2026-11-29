@@ -74,6 +74,23 @@ def init_db():
                 transcript_size INTEGER NOT NULL DEFAULT 0,
                 error TEXT DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS processing_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                stage TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                status TEXT NOT NULL,
+                queued_at TEXT NOT NULL,
+                started_at TEXT,
+                heartbeat_at TEXT,
+                ended_at TEXT,
+                error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_processing_attempt
+                ON processing_attempts(recording_id,stage) WHERE status IN ('queued','running');
+            CREATE INDEX IF NOT EXISTS processing_attempts_recording
+                ON processing_attempts(recording_id,stage,id DESC);
+            CREATE INDEX IF NOT EXISTS recordings_by_end_time ON recordings(end_time);
             CREATE TABLE IF NOT EXISTS removed_recording_totals (
                 id INTEGER PRIMARY KEY CHECK (id=1),
                 count INTEGER NOT NULL DEFAULT 0,
@@ -111,6 +128,9 @@ def init_db():
         recording_cols = {r[1] for r in c.execute("PRAGMA table_info(recordings)")}
         if "knowledge_base_id" not in recording_cols:
             c.execute("ALTER TABLE recordings ADD COLUMN knowledge_base_id INTEGER REFERENCES knowledge_bases(id)")
+
+        if "raw_path" not in recording_cols:
+            c.execute("ALTER TABLE recordings ADD COLUMN raw_path TEXT")
 
         transcript_cols = {r[1] for r in c.execute("PRAGMA table_info(transcripts)")}
         if "processed" not in transcript_cols:
@@ -207,27 +227,63 @@ def create_recording(task_id):
         return cur.lastrowid
 
 
-def finish_recording(rec_id, file_path, duration, file_size, status="completed", error=""):
+def finish_recording(rec_id, file_path, duration, file_size, status="completed", error="", attempt=None):
     with _conn() as c:
+        if attempt is not None and not end_attempt(c, attempt, status, error):
+            return False
         c.execute(
-            "UPDATE recordings SET end_time=?, duration=?, file_path=?, file_size=?, status=?, error=? "
-            "WHERE id=?",
-            (now_str(), duration, file_path, file_size, status, error, rec_id),
+            """UPDATE recordings SET end_time=COALESCE(NULLIF(end_time,''),?),duration=?,file_path=?,
+                      file_size=?,status=?,error=?,raw_path=CASE WHEN ?='completed' THEN NULL ELSE raw_path END
+               WHERE id=?""",
+            (now_str(), duration, file_path, file_size, status, error, status, rec_id),
         )
-
         if status == "completed" and file_size > 0:
             c.execute("INSERT OR IGNORE INTO transcripts(recording_id) VALUES(?)", (rec_id,))
+        return True
+
+
+def queue_attempt(conn, rec_id, stage, trigger):
+    return conn.execute("""INSERT OR IGNORE INTO processing_attempts
+                           (recording_id,stage,trigger,status,queued_at) VALUES(?,?,?,'queued',?)""",
+                        (rec_id, stage, trigger, now_str())).rowcount == 1
+
+
+def begin_attempt(conn, rec_id, stage):
+    queue_attempt(conn, rec_id, stage, "initial")
+    row = conn.execute("""SELECT id FROM processing_attempts
+                          WHERE recording_id=? AND stage=? AND status='queued'""", (rec_id, stage)).fetchone()
+    if row:
+        conn.execute("UPDATE processing_attempts SET status='running',started_at=?,heartbeat_at=? WHERE id=?",
+                     (now_str(), now_str(), row[0]))
+        return row[0]
+    return None
+
+
+def end_attempt(conn, attempt, status, error=""):
+    return conn.execute("""UPDATE processing_attempts SET status=?,error=?,ended_at=?
+                           WHERE id=? AND status='running'""",
+                        (status, error, now_str(), attempt)).rowcount == 1
+
+
+def heartbeat(attempt):
+    with _conn() as conn:
+        return conn.execute("""UPDATE processing_attempts SET heartbeat_at=?
+                               WHERE id=? AND status='running'""", (now_str(), attempt)).rowcount == 1
 
 
 def claim_transcript():
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        row = c.execute("""SELECT recording_id, file_path, processed, paragraphs FROM transcripts
-                           JOIN recordings ON id=recording_id WHERE transcripts.status='queued'
+        row = c.execute("""SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
+                           JOIN recordings ON id=recording_id
+                           WHERE transcripts.status='queued' AND recordings.status='completed'
                            ORDER BY recording_id LIMIT 1""").fetchone()
         if row:
+            attempt = begin_attempt(c, row[0], "transcript")
+            if attempt is None:
+                return None
             c.execute("UPDATE transcripts SET status='running' WHERE recording_id=?", (row[0],))
-            return dict(row)
+            return {**dict(row), "attempt": attempt}
 
 
 def transcript_metrics(paragraphs):
@@ -238,17 +294,26 @@ def transcript_metrics(paragraphs):
     return chars, len(paragraphs.encode("utf-8"))
 
 
-def checkpoint(rec_id, processed, paragraphs):
+def checkpoint(rec_id, processed, paragraphs, attempt=None):
     with _conn() as c:
         return c.execute("""UPDATE transcripts SET processed=?, paragraphs=?,
                                 transcript_chars=?, transcript_size=?
-                            WHERE recording_id=? AND status='running'""",
-                         (processed, paragraphs, *transcript_metrics(paragraphs), rec_id)).rowcount == 1
+                            WHERE recording_id=? AND status='running'
+                            AND (? IS NULL OR EXISTS(SELECT 1 FROM processing_attempts
+                                                     WHERE id=? AND status='running'))""",
+                         (processed, paragraphs, *transcript_metrics(paragraphs), rec_id, attempt, attempt)).rowcount == 1
 
 
-def set_transcript_result(rec_id, status, paragraphs=None, error=""):
+def set_transcript_result(rec_id, status, paragraphs=None, error="", attempt=None):
     chars, size = (None, None) if paragraphs is None else transcript_metrics(paragraphs)
     with _conn() as c:
+        if attempt is None:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("""SELECT id FROM processing_attempts WHERE recording_id=?
+                               AND stage='transcript' AND status='running'""", (rec_id,)).fetchone()
+            attempt = row[0] if row else None
+        if attempt is not None and not end_attempt(c, attempt, "interrupted" if status == "queued" else status, error):
+            return
         c.execute("""UPDATE transcripts SET status=?, paragraphs=COALESCE(?,paragraphs), error=?,
                             transcript_chars=COALESCE(?,transcript_chars), transcript_size=COALESCE(?,transcript_size)
                      WHERE recording_id=? AND status='running'""", (status, paragraphs, error, chars, size, rec_id))
@@ -257,17 +322,24 @@ def set_transcript_result(rec_id, status, paragraphs=None, error=""):
 def recover_transcripts():
     with _conn() as c:
         c.execute("UPDATE transcripts SET status='queued' WHERE status='running'")
-        c.execute("""UPDATE recordings SET status='failed', error='服务中断，录音未正常结束',
-                     end_time=? WHERE status='recording'""", (now_str(),))
+        c.execute("""UPDATE recordings SET status='failed', error='服务中断，录音未正常保存',
+                     end_time=COALESCE(NULLIF(end_time,''),?) WHERE status IN ('recording','stopping','saving')""",
+                  (now_str(),))
+        c.execute("""UPDATE processing_attempts SET status='interrupted',ended_at=?,error='服务重启'
+                     WHERE status='running'""", (now_str(),))
 
 
 def request_transcript(rec_id):
     with _conn() as c:
-        c.execute("""INSERT INTO transcripts(recording_id)
+        c.execute("BEGIN IMMEDIATE")
+        changed = c.execute("""INSERT INTO transcripts(recording_id)
                      SELECT id FROM recordings WHERE id=? AND status='completed'
                      ON CONFLICT(recording_id) DO UPDATE SET status='queued', error='', paragraphs=NULL, processed=0,
                                                             transcript_chars=0, transcript_size=0
-                     WHERE status='failed'""", (rec_id,))
+                     WHERE status='failed'""", (rec_id,)).rowcount
+        if changed:
+            queue_attempt(c, rec_id, "transcript", "manual")
+        return bool(changed)
 
 
 def get_transcript(rec_id):

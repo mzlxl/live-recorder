@@ -5,15 +5,16 @@
 支持：暂停(暂停 ffmpeg 录音)/恢复/停止，以及按任务时间窗口扫描与录制。
 """
 import ctypes
+import logging
 import os
 import platform
-import re
 import signal
 import subprocess
 import threading
 import time
 from contextlib import nullcontext
 from datetime import datetime
+from pathlib import Path
 
 # wintypes 只存在于 Windows，非 Windows 上不能导入，否则整个应用无法启动
 _IS_WINDOWS = platform.system() == "Windows"
@@ -29,7 +30,7 @@ from app import db
 from app.stealth import apply_stealth
 from app.platforms import get_platform
 from app.recorder import current_recorder, detect_ffmpeg
-from app.recorder.browser import BrowserAudioCapture
+from app.recorder.browser import BrowserAudioCapture, audio_duration
 from app.recorder.loopback import LoopbackCapture
 
 # 全局锁：系统音同一时刻只能录一路
@@ -139,6 +140,11 @@ def is_capturing(task_id):
     return task_id in _run_state
 
 
+def stopping_recording(task_id):
+    state = _run_state.get(task_id)
+    return state["rec_id"] if state and state["stop"] else None
+
+
 def is_paused(task_id):
     s = _run_state.get(task_id)
     return bool(s and s["paused"])
@@ -146,7 +152,7 @@ def is_paused(task_id):
 
 def pause_task(task_id):
     s = _run_state.get(task_id)
-    if not s or s["paused"]:
+    if not s or s["paused"] or s["stop"]:
         return False
     if not _is_custom_capture(s["proc"]):
         try:
@@ -161,7 +167,7 @@ def pause_task(task_id):
 
 def resume_task(task_id):
     s = _run_state.get(task_id)
-    if not s or not s["paused"]:
+    if not s or not s["paused"] or s["stop"]:
         return False
     if not _is_custom_capture(s["proc"]):
         try:
@@ -266,6 +272,8 @@ def _do_record(task):
     rec_id = None
     out_path = ""
     system_audio = False
+    attempt = None
+    raw_path = None
 
     try:
         if not ffmpeg_bin:
@@ -317,7 +325,16 @@ def _do_record(task):
                 # 无虚拟声卡：Windows 用 WASAPI 回环录系统输出；其他平台或不可用时退回浏览器内采集
                 loopback = LoopbackCapture(ffmpeg_bin, out_path)
                 use_loopback = _IS_WINDOWS and loopback.available()
-                capture = loopback if use_loopback else BrowserAudioCapture(page, ffmpeg_bin, out_path)
+                if use_loopback:
+                    capture = loopback
+                else:
+                    raw_dir = Path(config.STORAGE_DIR).parent / "capture_raw"
+                    raw_dir.mkdir(parents=True, exist_ok=True)
+                    raw_path = str(raw_dir / (Path(out_path).stem + ".webm"))
+                    capture = BrowserAudioCapture(page, ffmpeg_bin, out_path, raw_path=raw_path)
+                with db._conn() as conn:
+                    conn.execute("UPDATE recordings SET file_path=?,raw_path=? WHERE id=?",
+                                 (out_path, raw_path, rec_id))
                 capture.start()
                 ffmpeg_proc = capture
             _run_state[task_id] = {
@@ -330,6 +347,8 @@ def _do_record(task):
             # 5) 轮询：停止请求 / 超时 / 时间窗口结束 / 下播
             while ffmpeg_proc.poll() is None:
                 st = _run_state.get(task_id, {})
+                if st.get("stop"):
+                    break
                 # 浏览器采集的 page.evaluate 必须在录制线程调用，不能由 API 线程直接调用
                 if st.get("sync_capture") and _is_custom_capture(ffmpeg_proc):
                     want = bool(st.get("paused"))
@@ -343,8 +362,6 @@ def _do_record(task):
                         except Exception:
                             pass
                     st["sync_capture"] = False
-                if st.get("stop"):
-                    break
                 if time.time() - start_ts > config.MAX_RECORD_DURATION:
                     break
                 if not in_time_range(task):
@@ -360,6 +377,24 @@ def _do_record(task):
                     time.sleep(min(0.5, config.POLL_INTERVAL))
 
             # 6) 优雅停止：Windows 下 terminate() 是硬杀，MP4 来不及写 moov 头会变空文件
+            _run_state[task_id]["stop"] = True
+            saving_started = time.monotonic()
+            with db._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                attempt = db.begin_attempt(conn, rec_id, "save")
+                conn.execute("UPDATE recordings SET status='stopping' WHERE id=?", (rec_id,))
+
+            def saving():
+                with db._conn() as conn:
+                    conn.execute("UPDATE recordings SET status='saving' WHERE id=? AND status='stopping'", (rec_id,))
+
+            def heartbeat():
+                if not db.heartbeat(attempt):
+                    raise InterruptedError("保存尝试已失效")
+
+            if isinstance(capture, BrowserAudioCapture):
+                capture.on_flushed = saving
+                capture.save_heartbeat = heartbeat
             stderr_text = ""
             _custom_capture = (getattr(ffmpeg_proc, "is_browser_capture", False)
                                or getattr(ffmpeg_proc, "is_loopback", False))
@@ -382,23 +417,27 @@ def _do_record(task):
                 _, err = ffmpeg_proc.communicate()
                 stderr_text = (err or b"").decode("utf-8", "replace").strip()
             _suspended_pids.discard(ffmpeg_proc.pid)
+            saving()
 
             duration = int(time.time() - start_ts)
             size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
             if size == 0 or ffmpeg_proc.poll() not in (0, None):
                 detail = stderr_text if (capture and stderr_text) else _ffmpeg_error_hint(stderr_text, recorder)
-                db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail)
+                db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail, attempt=attempt)
                 browser.close()
                 return "录制失败：" + detail
             # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
-            metadata = subprocess.run([ffmpeg_bin, "-hide_banner", "-i", out_path],
-                                      capture_output=True, text=True, errors="replace", timeout=15)
-            clock = re.search(r"Duration: (\d+):(\d+):([\d.]+)", metadata.stderr)
-            if not clock or "Audio:" not in metadata.stderr:
-                raise RuntimeError("文件缺少可读取的音频时长或音轨")
-            duration = round(int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3]))
-            browser.close()
-            db.finish_recording(rec_id, out_path, duration, size, status="completed")
+            duration = capture.saved_duration if isinstance(capture, BrowserAudioCapture) else audio_duration(ffmpeg_bin, out_path)
+            if db.finish_recording(rec_id, out_path, duration, size, status="completed", attempt=attempt) and raw_path:
+                try:
+                    Path(raw_path).unlink(missing_ok=True)
+                except OSError:
+                    logging.exception("录音 %s 原始分片清理失败", rec_id)
+            logging.getLogger("uvicorn.error").info("录音 %s 保存总耗时 %.2fs", rec_id, time.monotonic() - saving_started)
+            try:
+                browser.close()
+            except Exception:
+                logging.exception("录音 %s 保存成功后的浏览器关闭失败", rec_id)
             return f"录制完成 {duration}s / {size} 字节"
     except Exception as e:
         st = _run_state.pop(task_id, None)
@@ -413,5 +452,5 @@ def _do_record(task):
         if rec_id:
             size = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
             db.finish_recording(rec_id, out_path, int(time.time() - start_ts), size,
-                                status="failed", error=str(e))
+                                status="failed", error=str(e), attempt=attempt)
         return f"录制异常: {e}"

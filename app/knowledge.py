@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+import time as clock
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 from heapq import nlargest
@@ -114,30 +115,49 @@ def ingest():
             SELECT r.id,r.knowledge_base_id,x.paragraphs FROM recordings r
             JOIN transcripts x ON x.recording_id=r.id
             LEFT JOIN knowledge_sources s ON s.recording_id=r.id
-            WHERE r.knowledge_base_id IS NOT NULL AND x.status='completed' AND s.recording_id IS NULL
+            WHERE r.knowledge_base_id IS NOT NULL AND r.status='completed'
+                AND x.status='completed' AND (s.recording_id IS NULL OR (s.status='failed'
+                    AND EXISTS(SELECT 1 FROM processing_attempts a WHERE a.recording_id=r.id
+                               AND a.stage='knowledge' AND a.status='queued')
+                    AND NOT EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=r.id)))
             ORDER BY r.id LIMIT 1
         """).fetchone()
         if row is None:
             return False
         pieces = []
-        for group in json.loads(row["paragraphs"] or "[]"):
-            for sentence in group:
-                phrase = transcription.simplified_text(sentence["text"]).strip()
-                if not phrase:
-                    continue
-                start, end = float(sentence["start"]), float(sentence["end"])
-                if pieces and len(pieces[-1][2]) + len(phrase) <= SEGMENT_SIZE and start - pieces[-1][1] < 20:
-                    first, _, previous = pieces[-1]
-                    pieces[-1] = (first, end, previous + " " + phrase)
-                else:
-                    pieces.append((start, end, phrase))
+        error = ""
+        try:
+            for group in json.loads(row["paragraphs"] or "[]"):
+                for sentence in group:
+                    phrase = transcription.simplified_text(sentence["text"]).strip()
+                    if not phrase:
+                        continue
+                    start, end = float(sentence["start"]), float(sentence["end"])
+                    if pieces and len(pieces[-1][2]) + len(phrase) <= SEGMENT_SIZE and start - pieces[-1][1] < 20:
+                        first, _, previous = pieces[-1]
+                        pieces[-1] = (first, end, previous + " " + phrase)
+                    else:
+                        pieces.append((start, end, phrase))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pieces.clear()
+            error = "原始文稿格式无效，无法建立知识索引"
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""DELETE FROM knowledge_sources WHERE recording_id=? AND status='failed'
+                        AND EXISTS(SELECT 1 FROM processing_attempts a WHERE a.recording_id=?
+                                   AND a.stage='knowledge' AND a.status='queued')
+                        AND NOT EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=?)""",
+                     (row["id"], row["id"], row["id"]))
         inserted = conn.execute("""
-            INSERT OR IGNORE INTO knowledge_sources(recording_id,knowledge_base_id,status,version)
-            SELECT r.id,r.knowledge_base_id,?,? FROM recordings r JOIN transcripts x ON x.recording_id=r.id
-            WHERE r.id=? AND x.status='completed' AND x.paragraphs IS ?
-        """, ("queued" if pieces else "empty", sha256((row["paragraphs"] or "").encode()).hexdigest(),
+            INSERT OR IGNORE INTO knowledge_sources(recording_id,knowledge_base_id,status,version,error)
+            SELECT r.id,r.knowledge_base_id,?,?,? FROM recordings r JOIN transcripts x ON x.recording_id=r.id
+            WHERE r.id=? AND r.status='completed' AND x.status='completed' AND x.paragraphs IS ?
+        """, ("failed" if error else "queued" if pieces else "empty",
+              sha256((row["paragraphs"] or "").encode()).hexdigest(), error,
               row["id"], row["paragraphs"])).rowcount
         if inserted:
+            attempt = db.begin_attempt(conn, row["id"], "knowledge")
+            if attempt is not None:
+                db.end_attempt(conn, attempt, "failed" if error else "completed", error)
             conn.executemany("INSERT INTO knowledge_segments(recording_id,start,end,text) VALUES(?,?,?,?)",
                              ((row["id"], *piece) for piece in pieces))
     return True
@@ -187,7 +207,13 @@ def open_model_response(path, data, settings):
 def model_request(path, data, settings):
     try:
         with open_model_response(path, data, settings) as response:
-            return json.loads(response.read(4 * 1024 * 1024))
+            deadline = clock.monotonic() + 45
+            output = bytearray()
+            while chunk := response.read1(65536):
+                output.extend(chunk)
+                if clock.monotonic() >= deadline or len(output) > 4 * 1024 * 1024:
+                    raise ValueError("模型响应读取超限")
+            return json.loads(output)
     except (OSError, ValueError) as exc:
         raise ModelError("模型请求失败，请检查服务地址、权限及额度") from exc
 
@@ -283,9 +309,12 @@ def enrich():
     chat_model, embedding_model = model_name("CHAT", settings), model_name("EMBEDDING", settings)
     vector_version = embedding_version(embedding_model, settings)
     with db._conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         source = conn.execute("""
-            SELECT s.* FROM knowledge_sources s
-            WHERE s.status!='empty' AND
+            SELECT s.* FROM knowledge_sources s JOIN recordings r ON r.id=s.recording_id
+            WHERE r.status='completed' AND s.status!='empty' AND NOT EXISTS(
+                SELECT 1 FROM processing_attempts a WHERE a.recording_id=s.recording_id
+                AND a.stage='knowledge' AND a.status='running') AND
                 ((? != '' AND s.status='queued') OR (? != '' AND s.embedding_error='' AND EXISTS(
                     SELECT 1 FROM knowledge_segments p WHERE p.recording_id=s.recording_id
                     AND p.embedding_model IS NOT ?)))
@@ -306,10 +335,13 @@ def enrich():
             SELECT id,start,end,text FROM knowledge_segments WHERE recording_id=?
             ORDER BY id LIMIT 10 OFFSET ?
         """, (rec_id, source["processed_groups"] * 10)).fetchall()
+        attempt = db.begin_attempt(conn, rec_id, "knowledge")
     try:
         if pending:
             vectors = embeddings(embedding_model, [row["text"] for row in pending], settings)
             with db._conn() as conn:
+                if not db.end_attempt(conn, attempt, "completed"):
+                    return True
                 conn.executemany("UPDATE knowledge_segments SET embedding=?,embedding_model=? WHERE id=?",
                                  ((json.dumps(vector), vector_version, row["id"])
                                   for row, vector in zip(pending, vectors)))
@@ -335,6 +367,8 @@ def enrich():
             except (KeyError, AttributeError, TypeError, ValueError) as exc:
                 raise ModelError("模型未返回有效的章节纪要") from exc
             with db._conn() as conn:
+                if not db.end_attempt(conn, attempt, "completed"):
+                    return True
                 conn.execute("""UPDATE knowledge_sources SET notes=?,processed_groups=processed_groups+1
                                 WHERE recording_id=? AND version=? AND status='queued'""",
                              (json.dumps(notes, ensure_ascii=False), *source_key))
@@ -346,10 +380,14 @@ def enrich():
                 settings,
             )
             with db._conn() as conn:
+                if not db.end_attempt(conn, attempt, "completed"):
+                    return True
                 conn.execute("""UPDATE knowledge_sources SET summary=?,status='completed'
                                 WHERE recording_id=? AND version=?""", (summary, *source_key))
-    except ModelError as exc:
+    except (ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
         with db._conn() as conn:
+            if not db.end_attempt(conn, attempt, "failed", str(exc)):
+                return True
             if pending:
                 conn.execute("""UPDATE knowledge_sources SET embedding_error=? WHERE recording_id=? AND version=?""",
                              (str(exc), *source_key))
@@ -357,16 +395,6 @@ def enrich():
                 conn.execute("""UPDATE knowledge_sources SET status='failed',error=?
                                 WHERE recording_id=? AND version=?""", (str(exc), *source_key))
     return True
-
-
-def retry(base_id, rec_id):
-    with db._conn() as conn:
-        return conn.execute("""UPDATE knowledge_sources SET
-                                   status=CASE WHEN status='failed' THEN 'queued' ELSE status END,
-                                   error='',embedding_error=''
-                               WHERE knowledge_base_id=? AND recording_id=?
-                               AND (status='failed' OR embedding_error!='')""",
-                            (base_id, rec_id)).rowcount == 1
 
 
 def run(stopping):
