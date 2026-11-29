@@ -103,11 +103,22 @@ def verify(page, url):
     assert invalid.status == 422 and "must-not-echo" not in invalid.text()
     page.get_by_role("button", name="模型配置").click()
     expect(page.locator("#knowledge-model-key")).to_have_value("")
+    page.locator("#knowledge-model-url").fill("invalid")
+    page.get_by_role("button", name="保存配置").click()
+    expect(page.locator("#knowledge-model-error")).to_contain_text("请填写完整的模型 API 地址")
+    page.locator("#knowledge-model-url").fill(model["base_url"])
     page.locator("#knowledge-model-key").fill("test-key")
     page.get_by_role("button", name="保存配置").click()
     expect(page.locator("#knowledge-model-dialog")).not_to_be_visible()
     assert "api_key" not in call("GET", "knowledge-model")
     assert Path(db.DB_PATH).with_name(".model-settings.json").is_file()
+    insecure = page.context.new_page()
+    insecure.add_init_script("Object.defineProperty(window, 'isSecureContext', {value: false})")
+    insecure.goto(url + "/#knowledge")
+    insecure.get_by_role("button", name="模型配置").click()
+    expect(insecure.locator("#knowledge-model-transport")).to_be_visible()
+    expect(insecure.locator("#knowledge-model-save")).to_be_disabled()
+    insecure.close()
     call("PUT", "knowledge-model", {"base_url": "https://another.example/v1", "chat_model": "test-chat"}, 422)
     empty_answer = call("POST", f"knowledge-bases/{other}/ask", {"question": "你好"})
     assert empty_answer["answer"] == "你好，可以继续提问。" and not empty_answer["matches"]
@@ -215,7 +226,8 @@ if __name__ == "__main__":
             }), isolated_service(Path(tmp)) as url, sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=config.BROWSER_EXECUTABLE)
                 try:
-                    verify(browser.new_page(viewport={"width": 390, "height": 780}), url)
+                    context = browser.new_context(viewport={"width": 390, "height": 780})
+                    verify(context.new_page(), url)
                 finally:
                     browser.close()
         finally:

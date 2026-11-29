@@ -121,6 +121,9 @@ function initKnowledge() {
       $("#knowledge-model-key").required = !model.has_api_key;
       $("#knowledge-model-key").placeholder = model.has_api_key ? "已设置，留空沿用" : "请输入 API Key";
       $("#knowledge-model-error").textContent = "";
+      $("#knowledge-model-transport").hidden = window.isSecureContext;
+      $("#knowledge-model-key").disabled = !window.isSecureContext;
+      $("#knowledge-model-save").disabled = !window.isSecureContext;
       modelDialog.showModal();
     } catch (e) {
       notify(e.message);
@@ -129,20 +132,34 @@ function initKnowledge() {
   modelDialog.addEventListener("close", () => { $("#knowledge-model-key").value = ""; });
   $("#knowledge-model-form").onsubmit = async (event) => {
     event.preventDefault();
-    const button = event.submitter;
+    const button = $("#knowledge-model-save");
     const error = $("#knowledge-model-error");
     error.textContent = "";
     if (!window.isSecureContext) {
-      error.textContent = "请通过 HTTPS 或 SSH 隧道的本机地址配置 API Key";
+      $("#knowledge-model-transport").hidden = false;
+      return;
+    }
+    const url = $("#knowledge-model-url");
+    const chat = $("#knowledge-model-chat");
+    const key = $("#knowledge-model-key");
+    const invalid = [
+      [url, !url.value.trim() || url.validity.typeMismatch, "请填写完整的模型 API 地址，例如 https://provider.example/v1"],
+      [chat, !chat.value.trim(), "请填写聊天模型名称"],
+      [key, key.required && !key.value.trim(), "请填写 API Key"],
+    ].find(([, failed]) => failed);
+    if (invalid) {
+      error.textContent = invalid[2];
+      invalid[0].focus();
       return;
     }
     button.disabled = true;
+    button.textContent = "正在保存…";
     try {
       const model = await api("knowledge-model", "PUT", {
-        base_url: $("#knowledge-model-url").value.trim(),
-        chat_model: $("#knowledge-model-chat").value.trim(),
+        base_url: url.value.trim(),
+        chat_model: chat.value.trim(),
         embedding_model: $("#knowledge-model-embedding").value.trim(),
-        api_key: $("#knowledge-model-key").value.trim(),
+        api_key: key.value.trim(),
       });
       showKnowledgeModelStatus(model);
       modelDialog.close();
@@ -151,6 +168,7 @@ function initKnowledge() {
       error.textContent = e.message;
     } finally {
       button.disabled = false;
+      button.textContent = "保存配置";
     }
   };
   $("#knowledge-reset").onclick = () => {

@@ -1632,6 +1632,17 @@ audio {
   color: var(--muted);
   font-size: 13px;
 }
+#knowledge-model-error {
+  color: #a63232;
+}
+#knowledge-model-transport {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: #fff4df;
+  color: #784b0e;
+  line-height: 1.5;
+}
 .knowledge-chat {
   display: grid;
   grid-template-rows: auto minmax(220px, 1fr) auto;
