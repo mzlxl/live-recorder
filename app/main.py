@@ -14,6 +14,8 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt, field_validator
@@ -68,6 +70,13 @@ app = FastAPI(title="直播录制系统", lifespan=lifespan)
 SESSION_COOKIE = "recorder_session"
 SESSION_SECONDS = 12 * 60 * 60
 PUBLIC_ROUTES = {("GET", "/login"), ("GET", "/healthz"), ("POST", "/api/login")}
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == "/api/knowledge-model":
+        return JSONResponse({"detail": "模型配置格式无效"}, status_code=422)
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.middleware("http")
@@ -393,6 +402,64 @@ class KnowledgeQuery(BaseModel):
         return {"task_id": self.task_id, "date_from": self.date_from, "date_to": self.date_to}
 
 
+class ChatTurn(BaseModel):
+    question: str = Field(max_length=500)
+    answer: str = Field(max_length=2000)
+
+
+class KnowledgeAsk(KnowledgeQuery):
+    history: list[ChatTurn] = Field(default_factory=list, max_length=4)
+
+
+class ModelSettingsIn(BaseModel):
+    base_url: str = Field(max_length=500)
+    api_key: str = Field(default="", max_length=2000)
+    chat_model: str = Field(max_length=200)
+    embedding_model: str = Field(default="", max_length=200)
+
+
+@app.get("/api/knowledge-model")
+def api_model_settings():
+    settings = knowledge.model_settings()
+    return {**{key: settings[key] for key in ("base_url", "chat_model", "embedding_model")},
+            "has_api_key": bool(settings["api_key"]), "chat_enabled": bool(knowledge.model_name("CHAT", settings))}
+
+
+@app.put("/api/knowledge-model")
+def api_save_model_settings(body: ModelSettingsIn, request: Request):
+    loopback = ("localhost", "127.0.0.1", "::1")
+    local_transport = request.url.hostname in loopback and (
+        (request.client is not None and request.client.host in loopback)
+        or (request.headers.get("origin") == f"http://{request.url.netloc}"
+            and request.headers.get("sec-fetch-site") == "same-origin")
+    )
+    if request.url.scheme != "https" and not local_transport:
+        raise HTTPException(403, "请通过 HTTPS 或 SSH 隧道的本机地址配置 API Key")
+    settings = {key: value.strip() for key, value in body.model_dump().items()}
+    try:
+        url = urlsplit(settings["base_url"])
+        valid = bool(url.hostname and (url.scheme == "https" or url.scheme == "http" and url.hostname in loopback))
+        valid = valid and not (url.username or url.password or url.query or url.fragment)
+        valid = valid and (url.port is None or url.port > 0)
+    except ValueError:
+        valid = False
+    if not valid or any(char.isspace() for char in settings["base_url"]):
+        raise HTTPException(422, "请输入 HTTPS 模型 API 地址，本机模型可使用回环 HTTP 地址")
+    if not settings["chat_model"]:
+        raise HTTPException(422, "请输入聊天模型名称")
+    current = knowledge.model_settings()
+    if not settings["api_key"] and settings["base_url"].rstrip("/") != current["base_url"].rstrip("/"):
+        raise HTTPException(422, "更换 API 地址时请填写该服务的 API Key")
+    settings["api_key"] = settings["api_key"] or current["api_key"]
+    if not settings["api_key"] or not all("!" <= char <= "~" for char in settings["api_key"]):
+        raise HTTPException(422, "请输入有效的 API Key")
+    try:
+        knowledge.save_model_settings(settings)
+    except OSError as exc:
+        raise HTTPException(500, "无法保存模型配置，请检查服务端存储权限") from exc
+    return api_model_settings()
+
+
 @app.get("/api/knowledge-bases")
 def api_knowledge_bases():
     return knowledge.list_bases()
@@ -435,9 +502,11 @@ def api_knowledge_search(base_id: int, body: KnowledgeQuery):
 
 
 @app.post("/api/knowledge-bases/{base_id}/ask")
-def api_knowledge_ask(base_id: int, body: KnowledgeQuery):
+def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
     require_knowledge_base(base_id)
-    return knowledge.ask(base_id, body.question, body.previous_question.strip(), **body.filters())
+    previous = body.history[-1].question if body.history else body.previous_question
+    return knowledge.ask(base_id, body.question, previous.strip(),
+                         [turn.model_dump() for turn in body.history], **body.filters())
 
 
 @app.get("/api/recordings/{rec_id}/transcript")

@@ -13,7 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 
 import config
 from app import db, knowledge
-from test_e2e import PROFILE, isolated_service, sign_in
+from test_e2e import PROFILE, isolated_service, pick, sign_in
 from test_library_ui import add_record
 
 
@@ -46,7 +46,9 @@ class ModelStub(BaseHTTPRequestHandler):
                     {"text": "无效的引用", "segment_id": -1},
                 ]}, ensure_ascii=False)
             else:
-                text = "先核对来源。[1]"
+                text = "先核对来源。[1]" if payload["证据"] else "你好，可以继续提问。"
+                if payload["对话历史"]:
+                    text = "接着刚才的话题。[1]"
             result = {"choices": [{"message": {"content": text}}]}
         else:
             self.send_error(404)
@@ -80,6 +82,7 @@ def wait_for_source(call, library_id, recording_id, ready):
 
 def verify(page, url):
     assert page.request.get(url + "/api/knowledge-bases").status == 401
+    assert page.request.get(url + "/api/knowledge-model").status == 401
     sign_in(page, url)
 
     def call(method, route, data=None, status=200):
@@ -88,18 +91,33 @@ def verify(page, url):
         return response.json()
 
     page.goto(url + "/#knowledge")
+    page.get_by_text("创建知识库", exact=True).first.click()
     page.locator("#knowledge-name").fill("AI")
     page.get_by_role("button", name="创建知识库").click()
-    expect(page.locator("#knowledge-base")).to_have_value("1")
+    expect(page.locator("#knowledge-base")).to_have_attribute("value", "1")
     call("POST", "knowledge-bases", {"name": "AI"}, 409)
     other = call("POST", "knowledge-bases", {"name": "投资"}, 201)["id"]
+    model = call("GET", "knowledge-model")
+    assert model["chat_enabled"] and model["has_api_key"] and "api_key" not in model
+    invalid = page.request.put(url + "/api/knowledge-model", data={"api_key": "must-not-echo"})
+    assert invalid.status == 422 and "must-not-echo" not in invalid.text()
+    page.get_by_role("button", name="模型配置").click()
+    expect(page.locator("#knowledge-model-key")).to_have_value("")
+    page.locator("#knowledge-model-key").fill("test-key")
+    page.get_by_role("button", name="保存配置").click()
+    expect(page.locator("#knowledge-model-dialog")).not_to_be_visible()
+    assert "api_key" not in call("GET", "knowledge-model")
+    assert Path(db.DB_PATH).with_name(".model-settings.json").is_file()
+    call("PUT", "knowledge-model", {"base_url": "https://another.example/v1", "chat_model": "test-chat"}, 422)
+    empty_answer = call("POST", f"knowledge-bases/{other}/ask", {"question": "你好"})
+    assert empty_answer["answer"] == "你好，可以继续提问。" and not empty_answer["matches"]
     task_in = {"name": "语义测试", "anchor_home": PROFILE, "knowledge_base_id": 999}
     call("POST", "tasks", task_in, 422)
 
     page.locator("#btn-add").click()
     page.locator("#f-name").fill("语义测试")
     page.locator("#f-home").fill(PROFILE)
-    page.locator("#f-knowledge").select_option(label="AI")
+    pick(page, page.locator("#f-knowledge"), "AI")
     page.locator("#task-form button[type=submit]").click()
     expect(page.locator("#editor")).not_to_be_visible()
     task = next(item["id"] for item in call("GET", "tasks") if item["name"] == "语义测试")
@@ -150,10 +168,21 @@ def verify(page, url):
     wait_for_source(call, 1, failed, lambda item: item["status"] == "completed")
 
     page.goto(url + "/#knowledge")
+    for width in (320, 390, 1440):
+        page.set_viewport_size({"width": width, "height": 780})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("#knowledge-base").focus()
+    page.keyboard.press("ArrowDown")
+    expect(page.get_by_role("listbox")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("listbox")).not_to_be_visible()
     page.locator("#knowledge-question").fill("如何降低幻觉")
-    page.get_by_role("button", name="提问", exact=True).click()
+    page.get_by_role("button", name="发送", exact=True).click()
     expect(page.locator(".knowledge-answer").first).to_have_text("先核对来源。[1]")
-    page.locator("#knowledge-results button[data-reference]").first.click()
+    page.locator("#knowledge-question").fill("举个例子")
+    page.locator("#knowledge-question").press("Enter")
+    expect(page.locator(".knowledge-answer").last).to_have_text("接着刚才的话题。[1]")
+    page.locator(".knowledge-answer button[data-reference]").first.click()
     expect(page.locator("#reader")).to_be_visible()
     page.wait_for_function("() => Math.abs(document.querySelector('#player').currentTime - 0.25) < 0.02")
     assert page.locator("#player").evaluate("(audio) => audio.duration === 1")

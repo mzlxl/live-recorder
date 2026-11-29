@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=knowledge" />
+    <link rel="stylesheet" href="style.css?v=knowledge-chat" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -128,40 +128,88 @@
           <div id="recording-list"></div>
         </div>
       </section>
-      <section id="page-knowledge" class="collection" hidden>
-        <header class="collection-head"><h1>知识库</h1></header>
-        <div class="panel knowledge-panel">
-          <form id="knowledge-create" class="knowledge-controls">
-            <label>知识库名称<input id="knowledge-name" required maxlength="80" /></label>
-            <button class="primary">创建知识库</button>
-          </form>
-          <label>当前知识库<select id="knowledge-base"></select></label>
-          <p id="knowledge-status" role="status"></p>
-        </div>
-        <div class="panel knowledge-panel" id="knowledge-content" hidden>
-          <h2>检索与问答</h2>
-          <form id="knowledge-query">
-            <div class="knowledge-controls">
-              <label>主播或任务<select id="knowledge-task"></select></label>
-              <label>开始日期<input id="knowledge-from" type="date" /></label>
-              <label>结束日期<input id="knowledge-to" type="date" /></label>
+      <section id="page-knowledge" class="collection knowledge-page" hidden>
+        <header class="knowledge-heading">
+          <h1>知识库</h1>
+          <button type="button" id="knowledge-model-open">模型配置</button>
+        </header>
+        <div class="knowledge-layout">
+          <aside class="panel knowledge-sidebar" aria-label="知识库与资料">
+            <label for="knowledge-base">当前知识库</label>
+            <button type="button" class="choice" id="knowledge-base"></button>
+            <button type="button" id="knowledge-reset"><i data-icon="plus"></i>新会话</button>
+            <button type="button" id="knowledge-archives-open"><i data-icon="library"></i>归档场次</button>
+            <details class="knowledge-create-panel">
+              <summary>创建知识库</summary>
+              <form id="knowledge-create">
+                <label for="knowledge-name">知识库名称</label>
+                <input id="knowledge-name" required maxlength="80" />
+                <button class="primary">创建知识库</button>
+              </form>
+            </details>
+            <p id="knowledge-status" role="status"></p>
+          </aside>
+          <section class="panel knowledge-chat" aria-label="知识助手对话">
+            <header class="knowledge-chat-header">
+              <h2>知识助手</h2>
+              <span id="knowledge-model-status" role="status"></span>
+            </header>
+            <div class="knowledge-chat-scroll" id="knowledge-chat-scroll">
+              <div class="knowledge-welcome" id="knowledge-welcome">
+                <span class="knowledge-assistant-mark"><i data-icon="audio"></i></span>
+                <h2>想聊点什么？</h2>
+                <p id="knowledge-welcome-hint">选一个知识库，提问或回顾直播。</p>
+              </div>
+              <div id="knowledge-results" aria-live="polite"></div>
             </div>
-            <label>问题或关键词<input id="knowledge-question" required maxlength="500" /></label>
-            <div class="knowledge-controls">
-              <button value="search">搜索原文</button>
-              <button class="primary" value="ask">提问</button>
-              <button type="button" id="knowledge-reset">新会话</button>
-            </div>
-          </form>
-          <div id="knowledge-results" aria-live="polite"></div>
-          <div class="knowledge-controls">
-            <h2>最近归档场次</h2>
-            <button type="button" id="knowledge-refresh">刷新</button>
-          </div>
-          <div id="knowledge-sources"></div>
+            <form id="knowledge-query" class="knowledge-composer">
+              <label class="sr-only" for="knowledge-question">输入消息</label>
+              <textarea id="knowledge-question" rows="2" required maxlength="500" placeholder="向知识助手提问…"></textarea>
+              <div class="knowledge-composer-actions">
+                <details class="knowledge-filters">
+                  <summary>资料范围</summary>
+                  <div class="knowledge-filter-fields">
+                    <label for="knowledge-task">主播或任务</label>
+                    <button type="button" class="choice" id="knowledge-task"></button>
+                    <label for="knowledge-from">开始日期</label>
+                    <input id="knowledge-from" type="date" />
+                    <label for="knowledge-to">结束日期</label>
+                    <input id="knowledge-to" type="date" />
+                  </div>
+                </details>
+                <button type="submit" value="search">搜索原文</button>
+                <button type="submit" class="primary" value="ask" id="knowledge-send">发送</button>
+              </div>
+            </form>
+          </section>
         </div>
       </section>
     </main>
+    <dialog id="knowledge-model-dialog" aria-labelledby="knowledge-model-title">
+      <form id="knowledge-model-form">
+        <header>
+          <h2 id="knowledge-model-title">模型配置</h2>
+          <button type="button" class="close" data-close aria-label="关闭"><i data-icon="close"></i></button>
+        </header>
+        <div class="form-body">
+          <label>OpenAI 兼容 API 地址<input id="knowledge-model-url" type="url" required maxlength="500" placeholder="https://provider.example/v1" /></label>
+          <label>聊天模型<input id="knowledge-model-chat" required maxlength="200" /></label>
+          <label>Embedding 模型（选填）<input id="knowledge-model-embedding" maxlength="200" /></label>
+          <label>API Key<input id="knowledge-model-key" type="password" maxlength="2000" autocomplete="new-password" /></label>
+          <p class="meta">启用后，提问和相关文稿会发送到所配置的模型服务。</p>
+          <p id="knowledge-model-error" role="status"></p>
+        </div>
+        <footer><button type="button" data-close>取消</button><button class="primary" type="submit">保存配置</button></footer>
+      </form>
+    </dialog>
+    <dialog id="knowledge-archives" aria-labelledby="knowledge-archives-title">
+      <header>
+        <h2 id="knowledge-archives-title">最近归档场次</h2>
+        <button type="button" class="close" data-close aria-label="关闭"><i data-icon="close"></i></button>
+      </header>
+      <div class="form-body" id="knowledge-sources"></div>
+      <footer><button type="button" id="knowledge-refresh">刷新</button></footer>
+    </dialog>
     <dialog id="editor" aria-labelledby="editor-title">
       <form id="task-form" novalidate>
         <header>
@@ -172,7 +220,10 @@
         </header>
         <div class="form-body">
           <label>任务名称<input id="f-name" required maxlength="160" autofocus /></label>
-          <label>归入知识库<select id="f-knowledge"></select></label>
+          <div class="field">
+            <label for="f-knowledge">归入知识库</label>
+            <button type="button" class="choice" id="f-knowledge"></button>
+          </div>
           <label
             >主播主页<input
               id="f-home"
@@ -367,7 +418,7 @@
     <div class="toast" id="toast" role="status"></div>
     <script src="controls.js?v=workspace-cleanup"></script>
     <script src="library.js?v=scheduled-cleanup"></script>
-    <script src="knowledge.js?v=1"></script>
-    <script src="app.js?v=knowledge"></script>
+    <script src="knowledge.js?v=2"></script>
+    <script src="app.js?v=knowledge-chat"></script>
   </body>
 </html>
