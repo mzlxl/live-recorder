@@ -207,10 +207,12 @@ mkdir -p models storage
 curl -fL --retry 2 -o models/ggml-small-q5_1.bin.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
 echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  models/ggml-small-q5_1.bin.part' | sha256sum -c - &&
   mv models/ggml-small-q5_1.bin.part models/ggml-small-q5_1.bin
-curl -fL --retry 2 -o models/sensevoice.tar.bz2 \
-  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
-tar -xjf models/sensevoice.tar.bz2 -C models
-mv models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17 models/sensevoice
+mkdir -p models/sensevoice
+curl -fL --retry 2 -o models/sensevoice/model.int8.onnx \
+  "https://modelscope.cn/api/v1/models/poloniumrock/SenseVoiceSmallOnnx/repo?Revision=master&FilePath=model.int8.onnx"
+curl -fL --retry 2 -o models/sensevoice/tokens.txt \
+  "https://modelscope.cn/api/v1/models/poloniumrock/SenseVoiceSmallOnnx/repo?Revision=master&FilePath=tokens.txt"
+echo 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51  models/sensevoice/model.int8.onnx' | sha256sum -c -
 docker compose up -d --build --wait
 docker compose ps
 ```
