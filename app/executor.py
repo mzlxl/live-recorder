@@ -213,7 +213,7 @@ def active_tasks():
 @contextmanager
 def _low_memory_recording_slot():
     """轻量模式下整组录制共享资源，与转写/保存 worker 互斥。"""
-    if not config.whisper_cpp_model():
+    if config.transcript_backend()[0] == "desktop":
         yield
         return
     low_memory_slot.acquire_shared()

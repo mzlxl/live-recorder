@@ -4,3 +4,4 @@ apscheduler
 playwright==1.40.0
 soundcard==0.4.6
 opencc-python-reimplemented==0.1.7
+numpy

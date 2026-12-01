@@ -1,7 +1,9 @@
 """以临时 SQLite 库验证录音完成、转写队列和时间戳。"""
 import json
+import os
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -107,6 +109,35 @@ class TranscriptTests(unittest.TestCase):
             {"word":"。","start":2,"end":2.1}, {"word":"下一段","start":6,"end":8}]}])
         self.assertEqual([len(group) for group in parts], [2, 1])
         self.assertEqual(parts[1][0], {"start":6, "end":8, "text":"下一段"})
+
+    def test_sensevoice_backend_and_words(self):
+        import config
+        from app import sensevoice
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_dir = Path(directory) / "model"
+            model_dir.mkdir()
+            (model_dir / sensevoice.MODEL_FILE).write_bytes(b"x")
+            (model_dir / sensevoice.TOKENS_FILE).write_bytes(b"x")
+            with patch("platform.system", return_value="Linux"), patch.dict(
+                os.environ, {"RECORDER_SENSEVOICE_DIR": str(model_dir), "RECORDER_WHISPER_CPP_MODEL": "/models/ggml.bin"}
+            ):
+                self.assertEqual(config.transcript_backend(), ("sensevoice", str(model_dir)))
+            with patch("platform.system", return_value="Linux"), patch.dict(
+                os.environ, {"RECORDER_SENSEVOICE_DIR": "", "RECORDER_WHISPER_CPP_MODEL": "/models/ggml.bin"}
+            ):
+                self.assertEqual(config.transcript_backend(), ("whisper_cpp", "/models/ggml.bin"))
+
+        result = types.SimpleNamespace(
+            tokens=["<|zh|>", "你", "好", "。"], timestamps=[0.0, 0.0, 0.4, 0.8], text="你好。"
+        )
+        self.assertEqual(sensevoice._words(result, 10.0, 1.0), [
+            {"word": "你", "start": 10.0, "end": 10.4},
+            {"word": "好", "start": 10.4, "end": 10.8},
+            {"word": "。", "start": 10.8, "end": 11.0},
+        ])
+        fallback = types.SimpleNamespace(tokens=[], timestamps=[], text="你好。")
+        self.assertEqual(sensevoice._words(fallback, 0, 1), [{"word": "你好。", "start": 0, "end": 1}])
 
 
 if __name__ == "__main__":

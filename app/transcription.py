@@ -92,7 +92,7 @@ def recognize(path, stopping, check=None):
         return paragraphs(json.loads(output.read_text(encoding="utf-8"))["segments"])
 
 
-def process(job, model_file, stopping):
+def process(job, model_file, stopping, backend="whisper_cpp"):
     rec_id = job["recording_id"]
     attempt = job["attempt"]
     start = last_progress = time.monotonic()
@@ -119,8 +119,9 @@ def process(job, model_file, stopping):
 
     try:
         if model_file:
-            # 原生推理异常（例如 SIGSEGV）只结束子进程；SQLite 事务保留最后一个完整块。
-            command = [sys.executable, "-m", "app.whisper_cpp", db.DB_PATH, str(rec_id), model_file, str(attempt)]
+            # 原生推理异常只结束子进程；SQLite 事务保留最后一个完整块。
+            module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"
+            command = [sys.executable, "-m", module, db.DB_PATH, str(rec_id), model_file, str(attempt)]
             with subprocess.Popen(command, cwd=config.BASE_DIR) as proc:
                 try:
                     while proc.poll() is None:
@@ -137,7 +138,8 @@ def process(job, model_file, stopping):
                             proc.wait()
                     raise
                 if proc.returncode:
-                    raise RuntimeError(f"量化转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
+                    label = "SenseVoice" if backend == "sensevoice" else "量化"
+                    raise RuntimeError(f"{label}转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
         else:
             result = recognize(job["file_path"], stopping, check)
             db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
@@ -149,16 +151,16 @@ def process(job, model_file, stopping):
 
 
 def run(stopping):
-    model_file = config.whisper_cpp_model()
+    backend, model_file = config.transcript_backend()
     while not stopping.is_set():
         job = None
-        if model_file:
+        if backend != "desktop":
             if executor.low_memory_slot.acquire(timeout=0.5):
                 try:
                     if not executor.recording_requested.is_set():
                         job = db.claim_transcript()
                         if job:
-                            process(job, model_file, stopping)
+                            process(job, model_file, stopping, backend)
                 finally:
                     executor.low_memory_slot.release()
         else:

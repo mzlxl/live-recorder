@@ -195,7 +195,7 @@ python deploy.py --on-server         # 明确按服务器模式运行
 
 ### 小内存 Linux 的 Docker Compose 部署
 
-服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 2 核、1792 MiB 内存（内存加交换上限 2304 MiB），给同机服务留出资源；`.env` 中的 `RECORDER_CPUS` 不能超过服务器实际核数，否则 Docker 会拒绝启动。内存紧张时可下调 `RECORDER_MEMORY`，或把 `RECORDER_MAX_CONCURRENT` 设为 2 减少并发浏览器实例。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
+服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 2 核、1792 MiB 内存（内存加交换上限 2304 MiB），给同机服务留出资源；`.env` 中的 `RECORDER_CPUS` 不能超过服务器实际核数，否则 Docker 会拒绝启动。内存紧张时可下调 `RECORDER_MEMORY`，或把 `RECORDER_MAX_CONCURRENT` 设为 2 减少并发浏览器实例。镜像内置 Chromium、ffmpeg、sherpa-onnx 和 whisper.cpp，使用浏览器采集。转录默认优先 SenseVoice int8，模型文件不齐时自动回退 whisper.cpp。
 
 在服务器执行：
 
@@ -207,6 +207,10 @@ mkdir -p models storage
 curl -fL --retry 2 -o models/ggml-small-q5_1.bin.part https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
 echo 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  models/ggml-small-q5_1.bin.part' | sha256sum -c - &&
   mv models/ggml-small-q5_1.bin.part models/ggml-small-q5_1.bin
+curl -fL --retry 2 -o models/sensevoice.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2
+tar -xjf models/sensevoice.tar.bz2 -C models
+mv models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17 models/sensevoice
 docker compose up -d --build --wait
 docker compose ps
 ```
@@ -243,7 +247,7 @@ ssh -N -L 8888:127.0.0.1:8888 tc
 
 公网访问请保留默认回环绑定，由 HTTPS 反向代理将所有路径转发至 `http://127.0.0.1:8888`，并保留原始 `Host` 请求头。在 Compose 的 `.env` 设置 `RECORDER_AUTH_SECURE_COOKIE=1`，执行 `docker compose up -d --wait`，随后通过 HTTPS 域名登录。普通本机访问和 SSH 隧道使用默认值。
 
-Chromium、ffmpeg、OpenCC 和 whisper.cpp 依赖均随镜像安装。量化模型保存在宿主机 `models/`，以只读方式挂载进容器。可用 `docker compose ps` 或 `curl -fsS http://127.0.0.1:8888/healthz` 查看服务健康状态，登录工作台后可查看采集组件状态。
+Chromium、ffmpeg、OpenCC、sherpa-onnx 和 whisper.cpp 依赖均随镜像安装。SenseVoice 的 `model.int8.onnx`、`tokens.txt` 与 whisper.cpp 的量化模型都保存在宿主机 `models/`，整个目录以只读方式挂载进容器。可用 `docker compose ps` 或 `curl -fsS http://127.0.0.1:8888/healthz` 查看服务健康状态，登录工作台后可查看采集组件状态。
 
 从同一目录更新和查看日志：
 
@@ -278,7 +282,7 @@ docker compose up -d --wait recorder
 
 登录后核对原有任务、文稿和录音，再决定何时清理旧卷。旧卷可作为迁移前的备份。
 
-Linux 已有 Python 环境可安装 `pywhispercpp==1.5.1`，将 `RECORDER_WHISPER_CPP_MODEL` 设为量化模型的完整路径，直接运行 `python run.py`。macOS 和 Windows 使用本地 Whisper 命令。Linux 轻量模式在独立进程中转写，优先检查和录制直播，浏览器和识别模型轮流占用资源。转写用 CPU 双线程依次处理任务，每次解码约两分钟，在块尾的低能量处切分；每块的文稿及进度一起写入 SQLite，重启从已保存的位置继续。长时间连续直播的吞吐量取决于 CPU 和发言密度，应按实机处理耗时判断队列能否追上录制。
+Linux 轻量模式优先使用 sherpa-onnx 的 SenseVoice int8：将 `RECORDER_SENSEVOICE_DIR` 指向包含 `model.int8.onnx` 和 `tokens.txt` 的目录（Docker 默认 `/models/sensevoice`），CPU 双线程，按 30 秒分块、块尾低能量切分，开启 ITN 并使用 `language=zh`。模型文件不齐时自动回退 whisper.cpp；在 `.env` 中设 `RECORDER_SENSEVOICE_DIR=` 可强制回退。直接运行 Python 时也可安装 `pywhispercpp==1.5.1` 并把 `RECORDER_WHISPER_CPP_MODEL` 设为量化模型完整路径。macOS 和 Windows 使用本地 Whisper 命令。轻量模式在独立进程中转写，优先检查和录制直播，浏览器和识别模型轮流占用资源；每块的文稿及进度一起写入 SQLite，重启从已保存的位置继续。长时间连续直播的吞吐量取决于 CPU 和发言密度，应按实机处理耗时判断队列能否追上录制。
 
 ## 自动化验证
 
@@ -308,6 +312,8 @@ python verify_recording.py --file 路径 # 只验证某个产物能否正常打�
 | VBCABLE_DEVICE | 自动探测 | Windows 采集设备名，如 `CABLE Output (VB-Audio Virtual Cable)`，自动匹配失败时手动指定 |
 | BLACKHOLE_DEVICE | none:BlackHole 2ch | macOS 采集设备名（avfoundation 格式） |
 | PULSE_SOURCE | recording.monitor | Linux 录制源（PulseAudio monitor） |
+| RECORDER_SENSEVOICE_DIR | Docker=`/models/sensevoice` | SenseVoice 模型目录；置空或文件不齐时回退 whisper.cpp |
+| RECORDER_WHISPER_CPP_MODEL | Docker=`/models/ggml-small-q5_1.bin` | whisper.cpp 量化模型完整路径（回退用） |
 
 ## 架构说明（轻量）
 

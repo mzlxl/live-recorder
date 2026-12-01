@@ -20,6 +20,7 @@ services:
       RECORDER_AI_API_KEY: "${RECORDER_AI_API_KEY:-}"
       RECORDER_AI_CHAT_MODEL: "${RECORDER_AI_CHAT_MODEL:-}"
       RECORDER_AI_EMBEDDING_MODEL: "${RECORDER_AI_EMBEDDING_MODEL:-}"
+      RECORDER_SENSEVOICE_DIR: "${RECORDER_SENSEVOICE_DIR:-/models/sensevoice}"
     volumes:
       - type: bind
         source: ./storage
@@ -33,8 +34,8 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ./models/ggml-small-q5_1.bin
-        target: /models/ggml-small-q5_1.bin
+        source: ./models
+        target: /models
         read_only: true
         bind:
           create_host_path: false

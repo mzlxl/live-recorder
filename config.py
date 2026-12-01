@@ -25,6 +25,30 @@ def whisper_cpp_model():
     return os.environ.get("RECORDER_WHISPER_CPP_MODEL") if platform.system() == "Linux" else None
 
 
+def sensevoice_dir():
+    """SenseVoice 轻量后端；模型文件不齐时返回 None 以便回退。"""
+    if platform.system() != "Linux":
+        return None
+    directory = os.environ.get("RECORDER_SENSEVOICE_DIR", "").strip()
+    if not directory:
+        return None
+    path = Path(directory)
+    if not (path / "model.int8.onnx").is_file() or not (path / "tokens.txt").is_file():
+        return None
+    return str(path)
+
+
+def transcript_backend():
+    """返回 (后端, 模型位置)；轻量模式与录制互斥，桌面沿用本地 Whisper。"""
+    directory = sensevoice_dir()
+    if directory:
+        return "sensevoice", directory
+    model = whisper_cpp_model()
+    if model:
+        return "whisper_cpp", model
+    return "desktop", None
+
+
 # 单次录制最大时长（秒），兜底防止检测失效录不停
 MAX_RECORD_DURATION = int(os.environ.get("RECORDER_MAX_DURATION", str(12 * 3600)))
 # 录制中轮询下播的间隔（秒）
