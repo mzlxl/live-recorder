@@ -178,6 +178,21 @@ python run.py
 
 ## 部署
 
+### 一键部署
+
+在项目根目录运行 `deploy.py`。本地开发机上会提交改动 → `git pull --rebase` → `git push` → 通过 `ssh tc` 连接服务器的 `~/live-recorder-system` → `git pull --ff-only` 与 `docker compose up -d --build --wait` → 检查健康状态并打印日志。
+
+如果脚本本身就在服务器的部署目录里运行，会自动识别为服务器模式：跳过提交、推送和 `ssh`，直接在当前目录 `git pull --ff-only` 并重新部署，然后检查健康状态和日志。识别依据是脚本所在目录等于 `--remote-dir`（默认 `~/live-recorder-system`）；也可用 `--on-server` / `--local` 强制指定。服务器模式下若工作区有未提交改动会直接报错，不会覆盖。
+
+```bash
+python deploy.py                     # Windows；macOS/Linux 用 python3 deploy.py
+python deploy.py -m "修复录制状态"    # 指定提交说明，不交互
+python deploy.py --dry-run           # 只打印会执行的命令，不改动任何东西
+python deploy.py --on-server         # 明确按服务器模式运行
+```
+
+本地模式需要已配置 `ssh tc` 别名；脚本只使用这个别名，不保存 IP 或密钥。它使用 `git add -A` 提交所有未忽略的改动；无改动时跳过提交，变基冲突会停下并提示如何处理。可用 `--host`、`--remote-dir`、`--remote-branch`、`--deploy-command`、`--health-url`、`--skip-health`、`--logs-command`、`--skip-logs` 调整行为，也支持对应的 `RECORDER_DEPLOY_*` 环境变量。默认部署命令带 `--build`，但 Docker 只重建变化的层，并非每次全量重建；服务器若不用 Compose，用 `--deploy-command` 换成实际的重新部署命令即可。
+
 ### 小内存 Linux 的 Docker Compose 部署
 
 服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 1.5 核、1152 MiB 内存，给同机服务留出资源。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
