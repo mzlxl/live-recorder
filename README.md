@@ -134,6 +134,13 @@ python run.py
 
 直接使用 Python 的已有部署，更新代码后在项目虚拟环境执行 `python -m pip install -r requirements.txt`，再启动服务。Docker 部署重新构建镜像即可。OpenCC 随 Python 包附带词典，无需额外的系统组件。
 
+**转录引擎**（录音库工具栏的「转写：硅基流动 / 本地模型」按钮切换，全局生效，默认硅基流动）：
+
+- 硅基流动使用 OpenAI 兼容的 `/v1/audio/transcriptions` 接口和 `FunAudioLLM/SenseVoiceSmall` 模型，国内直连、价格页标免费（需实名认证）。录音保存后按 1 小时切成物理分片，逐片上传，满足单文件 ≤1 小时 / 50MB 限制。云端不返回时间戳，文稿按句子字数比例估算分配到分片时长内，逐句回听与知识库索引沿用原有逻辑（时间为近似值）。
+- 配置 Key：在部署目录 `.env` 设置 `RECORDER_SILICONFLOW_API_KEY`，或在 `.model-settings.json` 中把 `base_url` 指向硅基流动并填写 `api_key`。专用环境变量优先；仅当 `.model-settings.json` 的 `base_url` 含 `siliconflow` 时复用其 Key，避免用错其他服务的凭证。可选 `RECORDER_SILICONFLOW_MODEL` 改模型，`RECORDER_PART_SECONDS` 改分片秒数（默认 3600）。
+- 未配置 Key 或未切换时，默认引擎仍显示为硅基流动但无法完成转录；此时在录音库切到「本地模型」即可用下面的本地方案。
+- 分片随录音一并删除（含「仅保留文稿」归档）；分片生成失败时云端转录会自动回退到整体文件现切。
+
 桌面默认复用本地 `whisper` 命令和多语言 `small` 模型。如果尚未安装，可在 Python 虚拟环境中运行 `python -m pip install openai-whisper`，并确保 ffmpeg 可执行。首次使用时 Whisper 会下载模型；已有缓存可离线使用。可用 `RECORDER_WHISPER` 指定命令的绝对路径，用 `RECORDER_WHISPER_MODEL` 选择模型。默认单任务、双 CPU 线程，服务重启后自动重新领取任务。
 
 ### 录音库清理
@@ -189,7 +196,10 @@ python deploy.py                     # Windows；macOS/Linux 用 python3 deploy.
 python deploy.py -m "修复录制状态"    # 指定提交说明，不交互
 python deploy.py --dry-run           # 只打印会执行的命令，不改动任何东西
 python deploy.py --on-server         # 明确按服务器模式运行
+python deploy.py -f                  # 强制部署：跳过部署前停录与保存等待
 ```
+
+真实部署前会调用服务 API 停止所有正在检查/录制的任务，并等到对应的录音全部保存完成后才执行重新部署，避免容器重启时丢文件。守卫在服务器上运行，需要管理员密码：用 `--password`、`RECORDER_DEPLOY_PASSWORD` 环境变量或交互输入提供；用户名默认从部署目录的 `.auth.json` 读取，也可用 `--username` 指定。`.auth.json` 只存密码哈希，无法还原密码。默认最多等待 900 秒（`--stop-timeout`），保存失败或超时会中止部署；确认可以接受丢文件时加 `-f` / `--force` 跳过守卫。dry-run 与 `--force` 都不需要凭据。
 
 本地模式需要已配置 `ssh tc` 别名；脚本只使用这个别名，不保存 IP 或密钥。它使用 `git add -A` 提交所有未忽略的改动；无改动时跳过提交，变基冲突会停下并提示如何处理。可用 `--host`、`--remote-dir`、`--remote-branch`、`--deploy-command`、`--health-url`、`--skip-health`、`--logs-command`、`--skip-logs` 调整行为，也支持对应的 `RECORDER_DEPLOY_*` 环境变量。默认部署命令带 `--build`，但 Docker 只重建变化的层，并非每次全量重建；服务器若不用 Compose，用 `--deploy-command` 换成实际的重新部署命令即可。
 

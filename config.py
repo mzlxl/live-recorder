@@ -49,6 +49,29 @@ def transcript_backend():
     return "desktop", None
 
 
+# 云端转录：文件分片时长（秒），硅基流动限制单文件 ≤1 小时 / 50MB
+PART_SECONDS = max(60, int(os.environ.get("RECORDER_PART_SECONDS", "3600")))
+SILICONFLOW_BASE_URL = os.environ.get("RECORDER_SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
+SILICONFLOW_API_KEY = os.environ.get("RECORDER_SILICONFLOW_API_KEY", "")
+SILICONFLOW_MODEL = os.environ.get("RECORDER_SILICONFLOW_MODEL", "FunAudioLLM/SenseVoiceSmall")
+
+
+def siliconflow_settings():
+    """专用环境变量优先；仅当 .model-settings.json 指向硅基流动时复用其 Key，避免用错服务的 Key。"""
+    base, key, model = SILICONFLOW_BASE_URL, SILICONFLOW_API_KEY, SILICONFLOW_MODEL
+    if not key:
+        try:
+            from app import knowledge
+            settings = knowledge.model_settings()
+            configured = (settings.get("base_url") or "").rstrip("/")
+            if "siliconflow" in configured and settings.get("api_key"):
+                base = configured
+                key = settings["api_key"]
+        except Exception:
+            pass
+    return {"base_url": base, "api_key": key, "model": model}
+
+
 # 单次录制最大时长（秒），兜底防止检测失效录不停
 MAX_RECORD_DURATION = int(os.environ.get("RECORDER_MAX_DURATION", str(12 * 3600)))
 # 录制中轮询下播的间隔（秒）

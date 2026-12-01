@@ -68,6 +68,10 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
                             WHERE recording_id=? AND status='queued'""", (db.now_str(), rec_id))
         else:
             conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
+        # 分片随整体音频一起删除；仅保留文稿时也删除分片
+        part_paths = [r[0] for r in conn.execute(
+            "SELECT file_path FROM recording_parts WHERE recording_id=?", (rec_id,))]
+        conn.execute("DELETE FROM recording_parts WHERE recording_id=?", (rec_id,))
         if row["file_path"]:
             path = Path(row["file_path"])
             if not path.resolve().is_relative_to(Path(config.STORAGE_DIR).resolve()):
@@ -80,6 +84,13 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
                     path.unlink(missing_ok=True)
                 except OSError as exc:
                     raise ValueError("无法删除音频，请检查文件占用或目录权限") from exc
+        for part_path in part_paths:
+            part = Path(part_path)
+            if part.resolve().is_relative_to(Path(config.STORAGE_DIR).resolve()):
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if row["raw_path"]:
             raw = Path(row["raw_path"])
             if raw.resolve().is_relative_to(Path(config.STORAGE_DIR).resolve().parent / "capture_raw"):

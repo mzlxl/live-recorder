@@ -118,7 +118,10 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
                 raise TimeoutError("转写连续 20 分钟没有新进度")
 
     try:
-        if model_file:
+        if backend == "siliconflow":
+            from app import siliconflow
+            siliconflow.recognize(rec_id, stopping, check)
+        elif model_file:
             # 原生推理异常只结束子进程；SQLite 事务保留最后一个完整块。
             module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"
             command = [sys.executable, "-m", module, db.DB_PATH, str(rec_id), model_file, str(attempt)]
@@ -150,11 +153,25 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
         db.set_transcript_result(rec_id, "failed", error=str(exc), attempt=attempt)
 
 
+def current_engine():
+    """全局转录引擎：siliconflow（默认）或 local。"""
+    try:
+        engine = db.get_setting("transcription_engine", "siliconflow")
+    except Exception:
+        engine = "siliconflow"
+    return engine if engine in ("siliconflow", "local") else "siliconflow"
+
+
 def run(stopping):
-    backend, model_file = config.transcript_backend()
     while not stopping.is_set():
         job = None
-        if backend != "desktop":
+        engine = current_engine()
+        backend, model_file = config.transcript_backend()
+        if engine == "siliconflow":
+            job = db.claim_transcript()
+            if job:
+                process(job, None, stopping, "siliconflow")
+        elif backend != "desktop":
             if executor.low_memory_slot.acquire(timeout=0.5):
                 try:
                     if not executor.recording_requested.is_set():

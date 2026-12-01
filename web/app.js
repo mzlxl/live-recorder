@@ -103,6 +103,32 @@ async function api(path, method = "GET", data) {
   }
   return result;
 }
+const engineLabels = { siliconflow: "转写：硅基流动", local: "转写：本地模型" };
+let transcriptEngine = "siliconflow";
+async function loadTranscriptEngine() {
+  try {
+    const info = await api("transcript-engine");
+    transcriptEngine = info.engine;
+    const btn = $("#transcript-engine");
+    btn.textContent = engineLabels[info.engine] || engineLabels.siliconflow;
+    if (!info.siliconflow_ready && info.engine === "siliconflow") btn.title = "硅基流动 API Key 未配置";
+  } catch (e) {
+    /* 引擎信息加载失败不影响主流程 */
+  }
+}
+async function toggleTranscriptEngine() {
+  const next = transcriptEngine === "siliconflow" ? "local" : "siliconflow";
+  try {
+    await api("transcript-engine", "PUT", { engine: next });
+    transcriptEngine = next;
+    $("#transcript-engine").textContent = engineLabels[next];
+    notify(next === "siliconflow" ? "已切换为硅基流动云端转写" : "已切换为本地模型转写");
+  } catch (e) {
+    notify(e.message);
+  }
+}
+$("#transcript-engine")?.addEventListener("click", toggleTranscriptEngine);
+
 $("#btn-logout").addEventListener("click", async () => {
   try {
     await api("logout", "POST");
@@ -1131,6 +1157,7 @@ $("#page-date").textContent = new Intl.DateTimeFormat("zh-CN", {
 }).format(new Date());
 initLibrary();
 initKnowledge();
+loadTranscriptEngine();
 navigate();
 status();
 setInterval(() => {

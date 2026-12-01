@@ -352,6 +352,40 @@ def start_recording(task):
     threading.Thread(target=_record_reserved, args=(task,), daemon=True).start()
 
 
+def _build_parts(rec_id, file_path, duration):
+    """保存成功后按 1 小时把整体录音切成物理分片，供云端转录逐片上传。
+
+    使用 ffmpeg stream copy，秒级完成且不重新编码；失败不阻断录制主流程，
+    云端转录会在分片缺失时回退到整体文件现切。
+    """
+    try:
+        from app import db as _db
+        from app.recorder import detect_ffmpeg as _ffmpeg
+        ffmpeg = _ffmpeg()
+        if not ffmpeg or not os.path.isfile(file_path):
+            return
+        parts = []
+        offset = 0.0
+        index = 0
+        total = float(duration or 0)
+        while offset < total:
+            span = min(float(config.PART_SECONDS), total - offset)
+            target = os.path.join(config.STORAGE_DIR, f"{Path(file_path).stem}_part{index:03d}.m4a")
+            cmd = [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset),
+                   "-i", file_path, "-t", str(span), "-c", "copy",
+                   "-avoid_negative_ts", "make_zero", target]
+            subprocess.run(cmd, check=True, capture_output=True, timeout=300)
+            size = os.path.getsize(target) if os.path.isfile(target) else 0
+            if size > 0:
+                parts.append((index, target, round(offset, 3), round(span, 3), size))
+            offset += span
+            index += 1
+        if parts:
+            _db.replace_parts(rec_id, parts)
+    except Exception:
+        logging.exception("录音 %s 生成分片失败", rec_id)
+
+
 def _ffmpeg_error_hint(stderr_text, recorder):
     text = (stderr_text or "").strip()
     low = text.lower()
@@ -532,11 +566,13 @@ def _do_record(task):
                 return "录制失败：" + detail
             # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
             duration = capture.saved_duration if isinstance(capture, BrowserAudioCapture) else audio_duration(ffmpeg_bin, out_path)
-            if db.finish_recording(rec_id, out_path, duration, size, status="completed", attempt=attempt) and raw_path:
-                try:
-                    Path(raw_path).unlink(missing_ok=True)
-                except OSError:
-                    logging.exception("录音 %s 原始分片清理失败", rec_id)
+            if db.finish_recording(rec_id, out_path, duration, size, status="completed", attempt=attempt):
+                _build_parts(rec_id, out_path, duration)
+                if raw_path:
+                    try:
+                        Path(raw_path).unlink(missing_ok=True)
+                    except OSError:
+                        logging.exception("录音 %s 原始分片清理失败", rec_id)
             logging.getLogger("uvicorn.error").info("录音 %s 保存总耗时 %.2fs", rec_id, time.monotonic() - saving_started)
             try:
                 browser.close()

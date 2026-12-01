@@ -377,7 +377,9 @@ def api_recording(rec_id: int):
     if not rec:
         raise HTTPException(404, "录音不存在")
     task = db.get_task(rec["task_id"])
-    return processing.attach([with_file_info({**rec, "task_name": task["name"] if task else ""})], detail=True)[0]
+    result = processing.attach([with_file_info({**rec, "task_name": task["name"] if task else ""})], detail=True)[0]
+    result["parts"] = db.list_parts(rec_id)
+    return result
 
 
 @app.post("/api/recordings/{rec_id}/processing/{stage}/retry")
@@ -387,6 +389,29 @@ def api_retry_processing(rec_id: int, stage: str):
     if not processing.retry(rec_id, stage):
         raise HTTPException(409, "该阶段当前无法重试，归档、运行中或原始文件缺失的录音不可重试")
     return {"ok": True}
+
+
+class TranscriptEngineIn(BaseModel):
+    engine: str
+
+
+@app.get("/api/transcript-engine")
+def api_transcript_engine():
+    engine = transcription.current_engine()
+    return {
+        "engine": engine,
+        "options": ["siliconflow", "local"],
+        "siliconflow_ready": bool(config.siliconflow_settings()["api_key"]),
+        "model": config.SILICONFLOW_MODEL,
+    }
+
+
+@app.put("/api/transcript-engine")
+def api_save_transcript_engine(body: TranscriptEngineIn):
+    if body.engine not in ("siliconflow", "local"):
+        raise HTTPException(422, "转录引擎只能是 siliconflow 或 local")
+    db.set_setting("transcription_engine", body.engine)
+    return {"ok": True, "engine": body.engine}
 
 
 class KnowledgeBaseIn(BaseModel):

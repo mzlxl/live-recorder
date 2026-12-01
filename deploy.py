@@ -5,6 +5,12 @@
     python deploy.py                     # 交互输入提交说明
     python deploy.py -m "修复录制状态"    # 直接指定提交说明
     python deploy.py --dry-run           # 只打印将执行的命令，不改动任何东西
+    python deploy.py -f                  # 强制部署：跳过部署前停录与等待保存
+
+真实部署前会调用服务 API 停止正在运行的录制任务，等待录音全部落盘后才执行
+重新部署，避免重启容器时丢失文件。需要管理员密码（--password / 环境变量
+RECORDER_DEPLOY_PASSWORD / 交互输入）；用户名默认从服务器 .auth.json 读取。
+--force 可跳过该守卫，但可能丢失未保存的录音。
 
 默认在本地通过 SSH 别名 tc 连接 ~/live-recorder-system；若识别到脚本已在
 服务器上，则直接在当前目录拉取并重新部署，不做提交/推送、也不调用 ssh。
@@ -18,7 +24,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import getpass
+import json
 import os
 import shlex
 import shutil
@@ -26,6 +35,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_HOST = "tc"
@@ -33,8 +43,104 @@ DEFAULT_DIR = "~/live-recorder-system"
 DEFAULT_DEPLOY_CMD = "docker compose up -d --build --wait"
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8888/healthz"
 DEFAULT_LOGS_CMD = "docker compose logs --tail 50 recorder"
+DEFAULT_STOP_TIMEOUT = 900
+DEFAULT_STOP_POLL = 5
 
 _dry_run = False
+
+
+# 在服务器上执行：调用现有登录/状态/停止接口，直到没有运行中任务且录音全部落盘。
+# 内联执行是因为首次部署时服务器代码尚未更新，守卫逻辑不能依赖仓库里的新文件。
+_GUARD_SOURCE = r'''
+import http.cookiejar, json, os, sys, time, urllib.error, urllib.request
+from pathlib import Path
+
+IN_PROGRESS = {"recording", "stopping", "saving", "queued", "running"}
+
+
+def main():
+    p = json.loads(os.environ["RECORDER_DEPLOY_GUARD"])
+    base = p["api_url"].rstrip("/")
+    password = os.environ.get("RECORDER_DEPLOY_PASSWORD", "")
+    username = p.get("username", "")
+    if not username:
+        auth_file = Path(p["auth_file"]).expanduser()
+        try:
+            username = json.loads(auth_file.read_text(encoding="utf-8"))["username"]
+        except Exception as exc:
+            raise SystemExit("[停录守卫] 无法从 %s 读取用户名：%s；请用 --username 指定" % (auth_file, exc))
+    if not username or not password:
+        raise SystemExit("[停录守卫] 缺少管理员凭据：请用 --username/--password 或 RECORDER_DEPLOY_USERNAME/RECORDER_DEPLOY_PASSWORD 提供；.auth.json 只有密码哈希，无法还原密码")
+
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def api(path, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data else {}
+        req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+        with opener.open(req, timeout=20) as resp:
+            raw = resp.read()
+        return json.loads(raw) if raw else None
+
+    api("/api/login", "POST", {"username": username, "password": password})
+
+    pending, failed = {}, {}
+    deadline = time.monotonic() + float(p["timeout"])
+    poll = max(1, int(p["poll"]))
+    clean = 0
+    last_running = None
+    notified = set()
+    while True:
+        status = api("/api/status") or {}
+        running = sorted(int(x) for x in status.get("running", []))
+        records = api("/api/recordings") or []
+        for rec in records:
+            stage = (rec.get("processing") or {}).get("save") or {}
+            state, rid = stage.get("status", ""), int(rec["id"])
+            if state in IN_PROGRESS:
+                pending.setdefault(rid, rec.get("task_id"))
+            elif rid in pending:
+                pending.pop(rid)
+                if state == "completed" and rec.get("file_exists"):
+                    print("[停录守卫] 录音 %s 已保存" % rid, flush=True)
+                else:
+                    failed[rid] = stage.get("error") or state
+
+        if running != last_running:
+            print("[停录守卫] 正在检查/录制：%s" % (running or "无"), flush=True)
+            last_running = running
+        for tid in running:
+            try:
+                result = api("/api/tasks/%s/stop" % tid, "POST") or {}
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (400, 404):  # 竞态：任务刚好结束
+                    raise
+                result = {}
+            if result.get("ok") and tid not in notified:
+                print("[停录守卫] 已请求任务 %s 停止" % tid, flush=True)
+                notified.add(tid)
+
+        if not running and not pending:
+            clean += 1
+            if clean >= 2:  # 连续两轮干净，降低调度器刚启动新任务的风险
+                if failed:
+                    detail = "；".join("录音 %s：%s" % (k, v or "保存失败") for k, v in failed.items())
+                    raise SystemExit("[停录守卫] 有录音保存失败，已中止部署：%s" % detail)
+                print("[停录守卫] 录制已停止且文件保存完成，可以继续部署", flush=True)
+                return
+        else:
+            clean = 0
+
+        if time.monotonic() >= deadline:
+            raise SystemExit("[停录守卫] 等待超时（%s 秒）：运行中任务 %s，未保存录音 %s。请人工检查后重试，或加 --force 强制部署。" % (
+                p["timeout"], running, sorted(pending)))
+        time.sleep(poll)
+
+
+if __name__ == "__main__":
+    main()
+'''
 
 
 class DeployError(RuntimeError):
@@ -48,8 +154,9 @@ def display(cmd: list[str]) -> str:
     return shlex.join(parts)
 
 
-def run(cmd: list[str], *, capture: bool = False, check: bool = True, mutating: bool = False) -> str:
-    print(f"$ {display(cmd)}", flush=True)
+def run(cmd: list[str], *, capture: bool = False, check: bool = True, mutating: bool = False,
+        label: str | None = None) -> str:
+    print(f"$ {label or display(cmd)}", flush=True)
     if _dry_run and mutating:
         print("  [dry-run] 跳过", flush=True)
         return "" if capture else None
@@ -105,6 +212,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--logs-command", default=os.environ.get("RECORDER_LOGS_CMD", DEFAULT_LOGS_CMD), help="部署后打印的日志命令")
     parser.add_argument("--skip-logs", action="store_true", help="不打印日志")
     parser.add_argument("--dry-run", action="store_true", help="只打印命令，不执行会改动的操作")
+    parser.add_argument("-f", "--force", action="store_true", help="强制部署：跳过部署前停止录制与等待文件保存（可能丢失未保存的录音）")
+    parser.add_argument("--username", default=os.environ.get("RECORDER_DEPLOY_USERNAME", ""), help="管理员用户名；不传则读取服务器 .auth.json 中的用户名")
+    parser.add_argument("--password", default=os.environ.get("RECORDER_DEPLOY_PASSWORD", ""), help="管理员密码；也可通过环境变量 RECORDER_DEPLOY_PASSWORD 提供，或交互输入")
+    parser.add_argument("--guard-python", default=os.environ.get("RECORDER_DEPLOY_PYTHON", "python3"), help="服务器上执行守卫的 Python 命令（默认 python3）")
+    parser.add_argument("--stop-timeout", type=int, default=DEFAULT_STOP_TIMEOUT, help="等待录制保存的最长秒数（默认 900）")
+    parser.add_argument("--stop-poll", type=int, default=DEFAULT_STOP_POLL, help="守卫轮询间隔秒数（默认 5）")
     return parser.parse_args(argv)
 
 
@@ -135,6 +248,48 @@ def detect_mode(args: argparse.Namespace) -> str:
             return "server"
 
     return "local"
+
+
+def guard_recordings(remote, args: argparse.Namespace, mode: str) -> None:
+    """真实部署前停止正在运行的录制任务，并等待所有录音落盘。"""
+    if args.force:
+        print("\n[停录守卫] --force：跳过停止录制与保存等待，直接部署（可能丢失未保存的录音）。", flush=True)
+        return
+    if _dry_run:
+        print("\n[停录守卫] dry-run：跳过停止录制与保存等待（真实部署前会执行）。", flush=True)
+        return
+
+    password = args.password
+    if not password and sys.stdin.isatty():
+        try:
+            password = getpass.getpass("部署前停止录制需要管理员密码：")
+        except EOFError:
+            password = ""
+    if not password:
+        raise DeployError("缺少管理员密码：请用 --password 或 RECORDER_DEPLOY_PASSWORD 提供；"
+                          ".auth.json 只保存密码哈希，无法还原密码（加 --force 可跳过）")
+
+    parts = urlsplit(args.health_url)
+    api_url = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else args.health_url.rsplit("/", 1)[0]
+    auth_file = os.path.join(str(ROOT) if mode == "server" else args.remote_dir, ".auth.json")
+    params = {
+        "api_url": api_url,
+        "auth_file": auth_file,
+        "username": args.username,
+        "timeout": max(1, args.stop_timeout),
+        "poll": max(1, args.stop_poll),
+    }
+    encoded = base64.b64encode(_GUARD_SOURCE.encode("utf-8")).decode("ascii")
+    inner = 'import base64;exec(base64.b64decode("' + encoded + '"))'
+    script = (f"RECORDER_DEPLOY_GUARD={shlex.quote(json.dumps(params, ensure_ascii=False))} "
+              f"RECORDER_DEPLOY_PASSWORD={shlex.quote(password)} "
+              f"{shlex.quote(args.guard_python)} -c {shlex.quote(inner)}")
+
+    print("\n[停录守卫] 检查并停止正在运行的录制任务，等待文件保存完成后再部署……", flush=True)
+    try:
+        remote(script, label=f"{args.guard_python} <停录守卫>（在服务器执行）")
+    except DeployError:
+        raise DeployError("停止录制或等待文件保存失败，已中止部署；请检查录制状态后重试，或加 --force 强制部署") from None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -210,6 +365,8 @@ def main(argv: list[str] | None = None) -> None:
             print("变基冲突：解决后执行 git rebase --continue，或执行 git rebase --abort 放弃；处理完再重跑本脚本。", file=sys.stderr)
             raise
         run(["git", "push", "origin", branch], mutating=True)
+
+    guard_recordings(remote, args, mode)
 
     print("\n[2/3] 拉取并重新部署" if mode == "server" else "\n[4/5] 服务器拉取并重新部署", flush=True)
     deploy_script = f"set -e; cd {qdir}; git pull --ff-only; {args.deploy_command}"

@@ -65,6 +65,18 @@ def init_db():
                 last_result TEXT
             );
             INSERT OR IGNORE INTO cleanup_policy(id) VALUES(1);
+            CREATE TABLE IF NOT EXISTS recording_parts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                part_index INTEGER NOT NULL,
+                file_path TEXT NOT NULL,
+                start_offset REAL NOT NULL DEFAULT 0,
+                duration REAL NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(recording_id, part_index)
+            );
+            CREATE INDEX IF NOT EXISTS recording_parts_recording
+                ON recording_parts(recording_id, part_index);
             CREATE TABLE IF NOT EXISTS transcripts (
                 recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
                 status TEXT NOT NULL DEFAULT 'queued',
@@ -74,6 +86,11 @@ def init_db():
                 transcript_size INTEGER NOT NULL DEFAULT 0,
                 error TEXT DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO app_settings(key,value) VALUES('transcription_engine','siliconflow');
             CREATE TABLE IF NOT EXISTS processing_attempts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
@@ -131,6 +148,9 @@ def init_db():
 
         if "raw_path" not in recording_cols:
             c.execute("ALTER TABLE recordings ADD COLUMN raw_path TEXT")
+
+        # 转录引擎全局设置（默认硅基流动）
+        c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('transcription_engine','siliconflow')")
 
         transcript_cols = {r[1] for r in c.execute("PRAGMA table_info(transcripts)")}
         if "processed" not in transcript_cols:
@@ -225,6 +245,36 @@ def create_recording(task_id):
             (task_id, now_str(), task_id),
         )
         return cur.lastrowid
+
+
+def list_parts(rec_id):
+    with _conn() as c:
+        rows = c.execute("""SELECT id, recording_id, part_index, file_path, start_offset, duration, file_size
+                            FROM recording_parts WHERE recording_id=? ORDER BY part_index""", (rec_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def replace_parts(rec_id, parts):
+    """原子替换录音的所有分片；parts 为 (part_index, file_path, start_offset, duration, file_size) 列表。"""
+    with _conn() as c:
+        c.execute("DELETE FROM recording_parts WHERE recording_id=?", (rec_id,))
+        c.executemany(
+            """INSERT INTO recording_parts(recording_id,part_index,file_path,start_offset,duration,file_size)
+               VALUES(?,?,?,?,?,?)""",
+            ((rec_id, *part) for part in parts),
+        )
+
+
+def get_setting(key, default=""):
+    with _conn() as c:
+        row = c.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    with _conn() as c:
+        c.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (key, value))
 
 
 def finish_recording(rec_id, file_path, duration, file_size, status="completed", error="", attempt=None):
