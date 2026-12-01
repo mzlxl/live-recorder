@@ -6,9 +6,10 @@
     python deploy.py -m "修复录制状态"    # 直接指定提交说明
     python deploy.py --dry-run           # 只打印将执行的命令，不改动任何东西
 
-默认在本地通过 SSH 别名 tc 连接 ~/live-recorder-system；若脚本本身就在该
-部署目录运行，则自动识别为服务器模式，直接在当前目录拉取并重新部署，不做
-提交/推送、也不调用 ssh。可用 --on-server / --local 强制指定模式。
+默认在本地通过 SSH 别名 tc 连接 ~/live-recorder-system；若识别到脚本已在
+服务器上，则直接在当前目录拉取并重新部署，不做提交/推送、也不调用 ssh。
+识别依次看：脚本所在目录是否为部署目录、ssh tc 返回的主机名是否与本机一致、
+当前目录是否正运行 recorder 容器。可用 --on-server / --local 强制指定模式。
 
 拉取后执行 docker compose up -d --build --wait，可用 --deploy-command 换成
 服务器上的其他重新部署命令。脚本不保存任何 IP 或密钥，只用 ssh tc 别名。
@@ -21,6 +22,7 @@ import datetime as dt
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -111,11 +113,28 @@ def detect_mode(args: argparse.Namespace) -> str:
         return "server"
     if args.local:
         return "local"
-    # 服务器上的部署目录就是脚本所在目录；不依赖 IP、密钥或额外标记文件。
+
+    # 1. 脚本就在部署目录里：最直接的信号。
     try:
-        return "server" if ROOT.resolve() == Path(args.remote_dir).expanduser().resolve() else "local"
+        if ROOT.resolve() == Path(args.remote_dir).expanduser().resolve():
+            return "server"
     except OSError:
-        return "local"
+        pass
+
+    # 2. 通过 ssh 别名对比主机名：能连上且主机名不同，说明是本地开发机。
+    #    连不上时继续用下面的本地线索判断，不依赖任何 IP 或密钥。
+    if shutil.which("ssh"):
+        remote_host = run(ssh_cmd(args.host, "hostname"), capture=True, check=False)
+        if remote_host:
+            return "server" if remote_host == socket.gethostname() else "local"
+
+    # 3. ssh 不通时，看当前目录是否正跑着 recorder 容器。
+    if shutil.which("docker"):
+        services = run(["docker", "compose", "ps", "--status", "running", "--format", "{{.Service}}"], cwd=ROOT, capture=True, check=False)
+        if "recorder" in services.splitlines():
+            return "server"
+
+    return "local"
 
 
 def main(argv: list[str] | None = None) -> None:

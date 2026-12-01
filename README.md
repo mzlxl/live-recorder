@@ -182,7 +182,7 @@ python run.py
 
 在项目根目录运行 `deploy.py`。本地开发机上会提交改动 → `git pull --rebase` → `git push` → 通过 `ssh tc` 连接服务器的 `~/live-recorder-system` → `git pull --ff-only` 与 `docker compose up -d --build --wait` → 检查健康状态并打印日志。
 
-如果脚本本身就在服务器的部署目录里运行，会自动识别为服务器模式：跳过提交、推送和 `ssh`，直接在当前目录 `git pull --ff-only` 并重新部署，然后检查健康状态和日志。识别依据是脚本所在目录等于 `--remote-dir`（默认 `~/live-recorder-system`）；也可用 `--on-server` / `--local` 强制指定。服务器模式下若工作区有未提交改动会直接报错，不会覆盖。
+如果脚本本身就在服务器上运行，会自动识别为服务器模式：跳过提交、推送和 `ssh`，直接在当前目录 `git pull --ff-only` 并重新部署，然后检查健康状态和日志。识别依次看三条线索：脚本所在目录是否为 `--remote-dir`（默认 `~/live-recorder-system`）、`ssh tc hostname` 是否与本机主机名一致、当前目录是否正运行着 `recorder` 容器；任一命中即按服务器处理。`ssh tc` 不通时会自动跳过主机名比对，不依赖 IP 或密钥。也可用 `--on-server` / `--local` 强制指定。服务器模式下若工作区有未提交改动会直接报错，不会覆盖。
 
 ```bash
 python deploy.py                     # Windows；macOS/Linux 用 python3 deploy.py
@@ -239,7 +239,7 @@ docker compose up -d --force-recreate --wait recorder
 ssh -N -L 8888:127.0.0.1:8888 tc
 ```
 
-浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限。
+浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限；三项默认已按 3 路并发调整为 3 核 / 2304m / 3072m。
 
 公网访问请保留默认回环绑定，由 HTTPS 反向代理将所有路径转发至 `http://127.0.0.1:8888`，并保留原始 `Host` 请求头。在 Compose 的 `.env` 设置 `RECORDER_AUTH_SECURE_COOKIE=1`，执行 `docker compose up -d --wait`，随后通过 HTTPS 域名登录。普通本机访问和 SSH 隧道使用默认值。
 
@@ -284,6 +284,7 @@ Linux 已有 Python 环境可安装 `pywhispercpp==1.5.1`，将 `RECORDER_WHISPE
 
 ```bash
 python -m unittest test_processing    # 夜间窗口、限次补偿、失联防覆盖、归档和真实音频重封装
+python -m unittest test_concurrency   # 并发槽位上限、超限拒绝、事件清理与轻量模式资源门
 python -m unittest test_transcription # 检查排队、恢复、失败重试和语句时间戳
 python -m unittest test_cleanup       # 检查清理期限、文稿保留和删除失败后的数据
 python test_library_ui.py             # 在三个浏览器引擎验收单条、批量删除和策略设置
@@ -300,6 +301,7 @@ python verify_recording.py --file 路径 # 只验证某个产物能否正常打�
 | RECORDER_PORT | 8000 | 服务端口 |
 | RECORDER_MAX_DURATION | 43200(12h) | 单次录制时长上限（秒） |
 | RECORDER_POLL_INTERVAL | 30 | 下播轮询间隔（秒） |
+| RECORDER_MAX_CONCURRENT | 3 | 最大并发录制数；超出时手动触发返回 409，定时扫描跳过本次 |
 | RECORDER_HEADLESS | Linux=1 其他=0 | 是否 headless（无头）运行浏览器 |
 | RECORDER_FFMPEG | 自动探测 | ffmpeg 路径，PATH 中找不到时手动指定 |
 | RECORDER_BROWSER | 自动探测 | 浏览器可执行文件路径或 PATH 中的命令名（系统 Chrome/Edge 优先） |
@@ -309,7 +311,7 @@ python verify_recording.py --file 路径 # 只验证某个产物能否正常打�
 
 ## 架构说明（轻量）
 
-单进程架构：`python run.py` 一个 uvicorn 进程同时提供 REST API、前端静态页、定时调度与录制执行，无需前后端分离、无需数据库服务（SQLite 单文件）、无需消息队列。部署仅需 Python + ffmpeg + chromium + 一个虚拟声卡驱动。
+单进程架构：`python run.py` 一个 uvicorn 进程同时提供 REST API、前端静态页、定时调度与录制执行，无需前后端分离、无需数据库服务（SQLite 单文件）、无需消息队列。最多 3 路并发录制（可由 `RECORDER_MAX_CONCURRENT` 调整），每路独立浏览器实例与采集器；第 4 路直接拒绝：手动触发返回 409，定时扫描跳过本次等待下个周期。为避免共享虚拟声卡/系统回环串音，只要已有其他任务在录，新任务就强制使用浏览器内采集（Web Audio/MediaRecorder）；单路时仍按原逻辑优先系统声卡。Linux whisper.cpp 轻量模式下，并发录制作为整体与转写/保存 worker 互斥。部署需 Python + ffmpeg + chromium；虚拟声卡驱动仅单路系统音模式需要。Compose 默认资源已按 3 路并发调整为 3 核 / 2304m，可通过 `.env` 中的 `RECORDER_CPUS`、`RECORDER_MEMORY` 覆盖。
 
 ## 说明与风险
 

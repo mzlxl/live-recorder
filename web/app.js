@@ -434,8 +434,11 @@ async function status() {
     }
     $("[data-action=folder]").hidden = !desktopFiles;
     const modes = { browser: "浏览器采集", system: "系统声卡", loopback: "系统回环" };
+    const load = s.active_recordings
+      ? " · 录制中 " + s.active_recordings + "/" + s.max_concurrent
+      : "";
     $("#status-bar").textContent =
-      modes[s.capture_mode] + (s.recorder_device_ready ? "已就绪" : "未就绪");
+      modes[s.capture_mode] + (s.recorder_device_ready ? "已就绪" : "未就绪") + load;
     $(".system").classList.toggle("ready", s.recorder_device_ready);
     $(".system").title = s.device_hint;
   } catch {

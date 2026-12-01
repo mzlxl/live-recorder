@@ -29,6 +29,8 @@ def whisper_cpp_model():
 MAX_RECORD_DURATION = int(os.environ.get("RECORDER_MAX_DURATION", str(12 * 3600)))
 # 录制中轮询下播的间隔（秒）
 POLL_INTERVAL = int(os.environ.get("RECORDER_POLL_INTERVAL", "30"))
+# 最大并发录制数：每路独立浏览器/采集器，超过上限直接拒绝
+MAX_CONCURRENT_RECORDINGS = max(1, int(os.environ.get("RECORDER_MAX_CONCURRENT", "3")))
 
 # 浏览器模式：Linux 服务器无显示器默认 headless（省资源），Mac/Windows 有头
 HEADLESS = os.environ.get("RECORDER_HEADLESS", "1" if platform.system() == "Linux" else "0") == "1"

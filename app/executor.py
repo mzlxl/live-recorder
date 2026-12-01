@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""录制执行器：核心流程「主播主页 → 检测开播 → 进直播间 → 系统音录制 → 下播自停」。
+"""录制执行器：核心流程「主播主页 → 检测开播 → 进直播间 → 音频录制 → 下播自停」。
 
-系统音是全局共享资源，同一时刻只允许一个任务在录，加锁保证不串音。
+最多 config.MAX_CONCURRENT_RECORDINGS 路并发，每路独立浏览器与采集器。
+多路并发时强制浏览器内采集，避免共享虚拟声卡/系统回环串音；单路时保持原有自动选路。
 支持：暂停(暂停 ffmpeg 录音)/恢复/停止，以及按任务时间窗口扫描与录制。
 """
 import ctypes
@@ -12,7 +13,7 @@ import signal
 import subprocess
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -33,10 +34,77 @@ from app.recorder import current_recorder, detect_ffmpeg
 from app.recorder.browser import BrowserAudioCapture, audio_duration
 from app.recorder.loopback import LoopbackCapture
 
-# 全局锁：系统音同一时刻只能录一路
-_lock = threading.Lock()
-# 轻量模式下优先录制，浏览器和模型互斥。
-low_memory_slot = threading.Lock()
+class _LowMemoryGate:
+    """轻量模式资源门：录制组可并发共享，转写/保存 worker 独占。
+
+    保留 Lock 风格的 acquire/release 供 worker 使用，录制侧用 acquire_shared/release_shared。
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._writer_waiting = 0
+
+    def acquire_shared(self):
+        with self._cond:
+            # 轻量模式优先录制：只让正在执行的 worker 阻塞，不等待中的 worker
+            while self._writer:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_shared(self):
+        with self._cond:
+            if self._readers <= 0:
+                raise RuntimeError("release unlocked shared slot")
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not blocking and timeout != -1:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        with self._cond:
+            if not blocking:
+                if self._writer or self._readers or self._writer_waiting:
+                    return False
+                self._writer = True
+                return True
+            deadline = None
+            if timeout is not None and timeout != -1:
+                deadline = time.monotonic() + timeout
+            self._writer_waiting += 1
+            try:
+                while self._writer or self._readers:
+                    if deadline is None:
+                        self._cond.wait()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(remaining)
+                self._writer = True
+                return True
+            finally:
+                self._writer_waiting -= 1
+                if self._writer_waiting == 0:
+                    self._cond.notify_all()
+
+    def release(self):
+        with self._cond:
+            if not self._writer:
+                raise RuntimeError("release unlocked slot")
+            self._writer = False
+            self._cond.notify_all()
+
+
+# 槽位计数：最多 config.MAX_CONCURRENT_RECORDINGS 路同时检查/录制
+_slot_lock = threading.Lock()
+_active_slots = 0
+# task_id -> 是否强制浏览器内采集（多路并发时避免系统音串音）
+_capture_policy = {}
+# 轻量模式下录制组与转写/保存 worker 互斥
+low_memory_slot = _LowMemoryGate()
 recording_requested = threading.Event()
 _running = set()
 last_result = {}
@@ -136,6 +204,25 @@ def is_running(task_id):
     return task_id in _running
 
 
+def active_tasks():
+    """正在检查或录制的 task_id 快照，供 API 并发读取。"""
+    with _slot_lock:
+        return list(_running)
+
+
+@contextmanager
+def _low_memory_recording_slot():
+    """轻量模式下整组录制共享资源，与转写/保存 worker 互斥。"""
+    if not config.whisper_cpp_model():
+        yield
+        return
+    low_memory_slot.acquire_shared()
+    try:
+        yield
+    finally:
+        low_memory_slot.release_shared()
+
+
 def is_capturing(task_id):
     return task_id in _run_state
 
@@ -214,25 +301,38 @@ def in_time_range(task):
 
 
 def _reserve(task):
+    global _active_slots
     if not in_time_range(task):
         return "不在扫描时间范围内，跳过"
-    if not _lock.acquire(blocking=False):
-        return "已有任务在检查或录制，本次跳过"
-    _running.add(task["id"])
-    recording_requested.set()
+    task_id = task["id"]
+    with _slot_lock:
+        if task_id in _running:
+            return "该任务已在检查或录制中"
+        limit = config.MAX_CONCURRENT_RECORDINGS
+        if _active_slots >= limit:
+            return f"当前已有 {_active_slots} 个任务在检查或录制（上限 {limit}），本次跳过"
+        # 已有其他任务在录时强制浏览器内采集，避免共享系统音串音
+        _capture_policy[task_id] = _active_slots > 0
+        _active_slots += 1
+        _running.add(task_id)
+        recording_requested.set()
 
 
 def _record_reserved(task):
+    global _active_slots
     task_id = task["id"]
     try:
-        with low_memory_slot if config.whisper_cpp_model() else nullcontext():
+        with _low_memory_recording_slot():
             last_result[task_id] = _do_record(task)
             return last_result[task_id]
     finally:
-        recording_requested.clear()
-        _running.discard(task_id)
+        with _slot_lock:
+            _active_slots -= 1
+            if _active_slots == 0:
+                recording_requested.clear()
+            _running.discard(task_id)
+            _capture_policy.pop(task_id, None)
         _run_state.pop(task_id, None)
-        _lock.release()
 
 
 def run_recording(task):
@@ -267,6 +367,8 @@ def _ffmpeg_error_hint(stderr_text, recorder):
 
 def _do_record(task):
     task_id = task["id"]
+    # 并发槽由 _reserve 决策：已有其他任务在录时必须走浏览器内采集，避免串音
+    force_browser = _capture_policy.get(task_id, False)
     platform = get_platform(task["platform"])
     recorder = current_recorder()
     ffmpeg_bin = detect_ffmpeg()
@@ -280,7 +382,7 @@ def _do_record(task):
     try:
         if not ffmpeg_bin:
             raise RuntimeError("未找到 ffmpeg，请安装后加入 PATH 或设置 RECORDER_FFMPEG")
-        system_audio = recorder.device_ready()
+        system_audio = (not force_browser) and recorder.device_ready()
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=config.HEADLESS,
@@ -311,7 +413,7 @@ def _do_record(task):
                 return "进入直播间失败"
 
             # 4) 创建产物记录，启动录制
-            #    有虚拟声卡时录系统音；没有时用浏览器内音频采集（无需额外驱动）
+            #    单路且有虚拟声卡时录系统音；多路并发强制浏览器内采集，每页独立不串音
             rec_id = db.create_recording(task_id)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = os.path.join(config.STORAGE_DIR, f"task{task_id}_{ts}.m4a")
@@ -324,9 +426,9 @@ def _do_record(task):
                     stderr=subprocess.PIPE,
                 )
             else:
-                # 无虚拟声卡：Windows 用 WASAPI 回环录系统输出；其他平台或不可用时退回浏览器内采集
-                loopback = LoopbackCapture(ffmpeg_bin, out_path)
-                use_loopback = _IS_WINDOWS and loopback.available()
+                # 无虚拟声卡或并发：Windows 单路可用 WASAPI 回环，其余走浏览器内采集
+                loopback = None if force_browser else LoopbackCapture(ffmpeg_bin, out_path)
+                use_loopback = bool(loopback) and _IS_WINDOWS and loopback.available()
                 if use_loopback:
                     capture = loopback
                 else:

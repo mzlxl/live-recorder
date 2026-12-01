@@ -8,10 +8,10 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     restart: unless-stopped
     init: true
-    cpus: ${RECORDER_CPUS:-1.5}
-    mem_limit: ${RECORDER_MEMORY:-1152m}
-    memswap_limit: ${RECORDER_MEMORY_SWAP:-1536m}
-    shm_size: 128m
+    cpus: ${RECORDER_CPUS:-3}
+    mem_limit: ${RECORDER_MEMORY:-2304m}
+    memswap_limit: ${RECORDER_MEMORY_SWAP:-3072m}
+    shm_size: 256m
     ports:
       - "${RECORDER_BIND_ADDRESS:-127.0.0.1}:${RECORDER_PUBLISHED_PORT:-8888}:8000"
     environment:

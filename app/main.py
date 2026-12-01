@@ -232,6 +232,7 @@ def api_status():
         "loopback": "未检测到虚拟声卡，已自动启用 Windows WASAPI 回环录系统输出（无需额外驱动）",
         "browser": "未检测到虚拟声卡，已自动启用浏览器内音频采集（macOS/Linux 无需额外驱动）",
     }
+    running = executor.active_tasks()
     return {
         "ffmpeg": ffmpeg_bin,
         "browser": config.BROWSER_EXECUTABLE,
@@ -240,7 +241,9 @@ def api_status():
         "capture_mode": mode,
         "device_hint": hints[mode],
         "desktop_files": fsutils.desktop_available(),
-        "running": list(executor._running),
+        "running": running,
+        "max_concurrent": config.MAX_CONCURRENT_RECORDINGS,
+        "active_recordings": len(running),
     }
 
 
@@ -529,7 +532,7 @@ def api_dashboard():
                 continue  # 清理可能与总览刷新同时发生
     stats["remaining_audio_size"] = audio_size
     stats["remaining_storage_size"] = audio_size + stats["transcript_size"]
-    running = [db.get_task(tid) for tid in executor._running]
+    running = [db.get_task(tid) for tid in executor.active_tasks()]
     running = [t for t in running if t]
     for t in running:
         t["paused"] = executor.is_paused(t["id"])
