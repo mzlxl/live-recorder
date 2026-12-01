@@ -254,12 +254,14 @@ function renderWorkspace() {
   }
   $("#task-title").textContent = t.name;
   const windowLabel =
-    t.scan_start || t.scan_end
-      ? (t.scan_start || "不限") +
-        " 至 " +
-        (t.scan_end || "不限") +
-        (t.scan_start && t.scan_end && t.scan_start > t.scan_end ? "（次日）" : "")
-      : "全天";
+    t.scan_start && t.scan_end && t.scan_start === t.scan_end
+      ? "全天"
+      : t.scan_start || t.scan_end
+        ? (t.scan_start || "不限") +
+          " 至 " +
+          (t.scan_end || "不限") +
+          (t.scan_start && t.scan_end && t.scan_start > t.scan_end ? "（次日）" : "")
+        : "全天";
   $("#task-meta").textContent = [
     t.anchor_name || "抖音直播",
     freq(t),

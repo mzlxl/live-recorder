@@ -129,11 +129,11 @@ class CleanupTests(unittest.TestCase):
             cleaning = jobs.get_job("library_cleanup").next_run_time
             scheduler.reload_jobs()
             self.assertEqual(jobs.get_job("library_cleanup").next_run_time, cleaning)
-            recording = jobs.get_job(f"task_{self.task}").next_run_time
+            recording = jobs.get_job("task_scanner").next_run_time
             cleanup.save_policy(False, "23:30", 7, True)
             scheduler.reload_cleanup_job()
             self.assertIsNone(jobs.get_job("library_cleanup"))
-            self.assertEqual(jobs.get_job(f"task_{self.task}").next_run_time, recording)
+            self.assertEqual(jobs.get_job("task_scanner").next_run_time, recording)
 
     def test_missing_audio_and_external_path(self):
         rec, path = self.record()

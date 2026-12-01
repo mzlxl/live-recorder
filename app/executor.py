@@ -201,6 +201,8 @@ def in_time_range(task):
     se = (task.get("scan_end") or "").strip()
     if not ss and not se:
         return True
+    if ss and se and ss == se:
+        return True  # 起止相同视为全天
     now = datetime.now().strftime("%H:%M")
     if ss and se:
         if ss <= se:

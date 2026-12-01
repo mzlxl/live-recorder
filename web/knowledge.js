@@ -92,13 +92,123 @@ function resetKnowledgeConversation() {
   updateKnowledgeScope();
 }
 
-function renderKnowledgeAnswer(answer, matches) {
-  const parts = answer.split(/(\[\d+\])/);
-  return parts.map((part) => {
-    const number = /^\[(\d+)\]$/.exec(part);
-    const match = number && matches[Number(number[1]) - 1];
-    return match ? referenceButton(match.recording_id, match.start, part) : esc(part);
-  }).join("");
+function renderKnowledgeInline(text, matches) {
+  const source = String(text ?? "");
+  const tokens = /\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|`([^`\n]+)`|\[(\d+)\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)|\*([^*\n]+?)\*|_([^_\n]+?)_/g;
+  let html = "";
+  let last = 0;
+  for (const token of source.matchAll(tokens)) {
+    html += esc(source.slice(last, token.index));
+    const [raw, strongStar, strongUnder, code, ref, linkText, linkUrl, emStar, emUnder] = token;
+    if (strongStar !== undefined || strongUnder !== undefined) {
+      html += "<strong>" + renderKnowledgeInline(strongStar ?? strongUnder, matches) + "</strong>";
+    } else if (code !== undefined) {
+      html += "<code>" + esc(code) + "</code>";
+    } else if (ref !== undefined) {
+      const match = matches[Number(ref) - 1];
+      html += match ? referenceButton(match.recording_id, match.start, "[" + ref + "]") : esc("[" + ref + "]");
+    } else if (linkText !== undefined) {
+      html += '<a href="' + esc(linkUrl) + '" target="_blank" rel="noopener noreferrer">' +
+        renderKnowledgeInline(linkText, matches) + "</a>";
+    } else {
+      html += "<em>" + renderKnowledgeInline(emStar ?? emUnder, matches) + "</em>";
+    }
+    last = token.index + raw.length;
+  }
+  return html + esc(source.slice(last));
+}
+
+function renderKnowledgeMarkdown(text, matches) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const html = [];
+  let paragraph = [];
+  let list = null;
+  let quote = [];
+  let code = null;
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    html.push("<p>" + paragraph.map((line) => renderKnowledgeInline(line, matches)).join("<br>") + "</p>");
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!list) return;
+    html.push("<" + list.tag + ">" + list.items.map((item) =>
+      "<li>" + renderKnowledgeInline(item, matches) + "</li>").join("") + "</" + list.tag + ">");
+    list = null;
+  };
+  const flushQuote = () => {
+    if (!quote.length) return;
+    html.push("<blockquote>" + quote.map((line) => renderKnowledgeInline(line, matches)).join("<br>") + "</blockquote>");
+    quote = [];
+  };
+  const flushBlocks = () => {
+    flushParagraph();
+    flushList();
+    flushQuote();
+  };
+  const flushCode = () => {
+    if (code === null) return;
+    html.push("<pre><code>" + esc(code.join("\n")) + "</code></pre>");
+    code = null;
+  };
+
+  for (const line of lines) {
+    if (code !== null) {
+      if (/^\s*```/.test(line)) flushCode();
+      else code.push(line);
+      continue;
+    }
+    if (/^\s*```/.test(line)) {
+      flushBlocks();
+      code = [];
+      continue;
+    }
+    const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushBlocks();
+      const level = Math.min(heading[1].length + 1, 4);
+      html.push("<h" + level + ">" + renderKnowledgeInline(heading[2].trim(), matches) + "</h" + level + ">");
+      continue;
+    }
+    if (!line.trim()) {
+      flushBlocks();
+      continue;
+    }
+    const bullet = /^\s*[*+-]\s+(.*)$/.exec(line);
+    const ordered = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if (bullet || ordered) {
+      flushParagraph();
+      flushQuote();
+      const tag = ordered ? "ol" : "ul";
+      if (list && list.tag !== tag) flushList();
+      if (!list) list = { tag, items: [] };
+      list.items.push((bullet || ordered)[1].trim());
+      continue;
+    }
+    const quoted = /^\s*>\s?(.*)$/.exec(line);
+    if (quoted) {
+      flushParagraph();
+      flushList();
+      quote.push(quoted[1]);
+      continue;
+    }
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      flushBlocks();
+      html.push("<hr>");
+      continue;
+    }
+    flushList();
+    flushQuote();
+    paragraph.push(line.trim());
+  }
+  flushCode();
+  flushBlocks();
+  return html.join("");
+}
+
+function renderKnowledgeAnswer(answer, matches = []) {
+  return renderKnowledgeMarkdown(answer, matches || []);
 }
 
 function scrollKnowledgeChat() {
@@ -199,8 +309,9 @@ function initKnowledge() {
     pendingKnowledgeTurn = entry;
     updateKnowledgeScope();
     const controller = action === "ask" ? new AbortController() : null;
-    const streamed = document.createElement("p");
+    const streamed = document.createElement("div");
     streamed.className = "knowledge-answer";
+    let streamedText = "";
     if (controller) knowledgeStream = controller;
     try {
       const body = {
@@ -223,8 +334,9 @@ function initKnowledge() {
             : "未找到相关原文，正在生成回答…";
         }
         if (event.type === "delta") {
+          streamedText += event.text;
           if (!streamed.isConnected) response.replaceChildren(streamed);
-          streamed.append(document.createTextNode(event.text));
+          streamed.innerHTML = renderKnowledgeMarkdown(streamedText, []);
           scrollKnowledgeChat();
         }
       }) : await api("knowledge-bases/" + base + "/search", "POST", body);
@@ -236,7 +348,7 @@ function initKnowledge() {
       response.innerHTML =
         (result.started_from ? '<p class="knowledge-message-status">从问题识别的录音时间：' +
           esc(result.started_from) + ' 至 ' + esc(result.started_before) + '（不含结束时间）</p>' : '') +
-        (result.answer ? '<p class="knowledge-answer">' + renderKnowledgeAnswer(result.answer, result.matches) + '</p>' : '') +
+        (result.answer ? '<div class="knowledge-answer">' + renderKnowledgeAnswer(result.answer, result.matches) + '</div>' : '') +
         (result.error ? '<p class="knowledge-message-status">' + esc(result.error) + '</p>' : '') +
         (result.matches.length ? '<details class="knowledge-evidence"' +
           (action === "search" || !result.answer ? ' open' : '') + '><summary>引用原文 · ' +
