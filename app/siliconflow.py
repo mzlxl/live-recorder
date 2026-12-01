@@ -42,7 +42,8 @@ def _split_sentences(text):
 
 def _timed_paragraphs(text, start, duration):
     """把一段文本按字数比例映射到 [start, start+duration]，生成段落列表。"""
-    sentences = _split_sentences(text)
+    sentences = [s for s in _split_sentences(text)
+                 if re.search(r"[\u4e00-\u9fffA-Za-z0-9]", s)]
     if not sentences:
         return []
     weights = [len(s) for s in sentences]
