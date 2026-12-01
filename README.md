@@ -195,7 +195,7 @@ python deploy.py --on-server         # 明确按服务器模式运行
 
 ### 小内存 Linux 的 Docker Compose 部署
 
-服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 1.5 核、1152 MiB 内存，给同机服务留出资源。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
+服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 2 核、1792 MiB 内存（内存加交换上限 2304 MiB），给同机服务留出资源；`.env` 中的 `RECORDER_CPUS` 不能超过服务器实际核数，否则 Docker 会拒绝启动。内存紧张时可下调 `RECORDER_MEMORY`，或把 `RECORDER_MAX_CONCURRENT` 设为 2 减少并发浏览器实例。镜像内置 Chromium、ffmpeg 和 whisper.cpp，使用浏览器采集。
 
 在服务器执行：
 
@@ -239,7 +239,7 @@ docker compose up -d --force-recreate --wait recorder
 ssh -N -L 8888:127.0.0.1:8888 tc
 ```
 
-浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限；三项默认已按 3 路并发调整为 3 核 / 2304m / 3072m。
+浏览器打开 [录制工作台](http://127.0.0.1:8888)。已有部署可通过仓库根目录的 `.env` 中的 `RECORDER_PUBLISHED_PORT` 覆盖默认端口。修改后执行 `docker compose up -d --wait`，并同步修改隧道的远端端口。镜像源以及 `RECORDER_CPUS`、`RECORDER_MEMORY` 和 `RECORDER_MEMORY_SWAP` 也可写入 `.env`，最后一项是内存与交换空间的合计上限；三项默认按服务器 2 核调整为 2 核 / 1792m / 2304m。
 
 公网访问请保留默认回环绑定，由 HTTPS 反向代理将所有路径转发至 `http://127.0.0.1:8888`，并保留原始 `Host` 请求头。在 Compose 的 `.env` 设置 `RECORDER_AUTH_SECURE_COOKIE=1`，执行 `docker compose up -d --wait`，随后通过 HTTPS 域名登录。普通本机访问和 SSH 隧道使用默认值。
 
@@ -311,7 +311,7 @@ python verify_recording.py --file 路径 # 只验证某个产物能否正常打�
 
 ## 架构说明（轻量）
 
-单进程架构：`python run.py` 一个 uvicorn 进程同时提供 REST API、前端静态页、定时调度与录制执行，无需前后端分离、无需数据库服务（SQLite 单文件）、无需消息队列。最多 3 路并发录制（可由 `RECORDER_MAX_CONCURRENT` 调整），每路独立浏览器实例与采集器；第 4 路直接拒绝：手动触发返回 409，定时扫描跳过本次等待下个周期。为避免共享虚拟声卡/系统回环串音，只要已有其他任务在录，新任务就强制使用浏览器内采集（Web Audio/MediaRecorder）；单路时仍按原逻辑优先系统声卡。Linux whisper.cpp 轻量模式下，并发录制作为整体与转写/保存 worker 互斥。部署需 Python + ffmpeg + chromium；虚拟声卡驱动仅单路系统音模式需要。Compose 默认资源已按 3 路并发调整为 3 核 / 2304m，可通过 `.env` 中的 `RECORDER_CPUS`、`RECORDER_MEMORY` 覆盖。
+单进程架构：`python run.py` 一个 uvicorn 进程同时提供 REST API、前端静态页、定时调度与录制执行，无需前后端分离、无需数据库服务（SQLite 单文件）、无需消息队列。最多 3 路并发录制（可由 `RECORDER_MAX_CONCURRENT` 调整），每路独立浏览器实例与采集器；第 4 路直接拒绝：手动触发返回 409，定时扫描跳过本次等待下个周期。为避免共享虚拟声卡/系统回环串音，只要已有其他任务在录，新任务就强制使用浏览器内采集（Web Audio/MediaRecorder）；单路时仍按原逻辑优先系统声卡。Linux whisper.cpp 轻量模式下，并发录制作为整体与转写/保存 worker 互斥。部署需 Python + ffmpeg + chromium；虚拟声卡驱动仅单路系统音模式需要。Compose 默认资源按服务器 2 核调整为 2 核 / 1792m，可通过 `.env` 中的 `RECORDER_CPUS`、`RECORDER_MEMORY` 覆盖，且 CPU 值不得超过服务器实际核数。
 
 ## 说明与风险
 
