@@ -278,7 +278,10 @@ def guard_recordings(remote, args: argparse.Namespace, mode: str) -> None:
 
     parts = urlsplit(args.health_url)
     api_url = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else args.health_url.rsplit("/", 1)[0]
-    auth_file = os.path.join(str(ROOT) if mode == "server" else args.remote_dir, ".auth.json")
+    # 守卫脚本在服务器（Linux）执行，路径必须用正斜杠，避免 Windows 反斜杠
+    # 经 json.dumps + 多层 shell 传输后被吞掉导致 JSONDecodeError。
+    remote_dir = str(ROOT) if mode == "server" else args.remote_dir
+    auth_file = remote_dir.replace("\\", "/").rstrip("/") + "/.auth.json"
     params = {
         "api_url": api_url,
         "auth_file": auth_file,
