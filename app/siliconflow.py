@@ -140,7 +140,10 @@ def recognize(rec_id, stopping, check=None):
     processed = float(state["processed"] or 0)
     total_duration = float(record["duration"] or 0)
 
-    with tempfile.TemporaryDirectory(prefix="recorder-sf-") as tmp:
+    # 临时目录放在有明确写权限的 storage 下（部分容器 /tmp 挂载受限）
+    temp_root = os.path.join(os.path.dirname(db.DB_PATH), "sf-temp")
+    os.makedirs(temp_root, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="recorder-sf-", dir=temp_root) as tmp:
         for index, part in enumerate(parts):
             offset = float(part["start_offset"] or 0)
             duration = float(part["duration"] or 0)
@@ -164,27 +167,28 @@ def recognize(rec_id, stopping, check=None):
             if not db.checkpoint(rec_id, processed, payload):
                 raise InterruptedError
 
-    # 没有分片表的历史录音：按配置时长内存切片
+    # 没有分片表的历史录音：按配置时长内存切片（必须有自己的临时目录作用域）
     if not parts:
         path = record.get("file_path")
         if not path or not os.path.isfile(path):
             raise ValueError("录音文件缺失，请还原文件后重试")
-        offset = processed
-        while offset < total_duration:
-            if stopping.is_set():
-                raise InterruptedError
-            if check:
-                check()
-            duration = min(config.PART_SECONDS, total_duration - offset)
-            chunk = os.path.join(tmp, f"chunk_{int(offset)}.m4a")
-            _slice_part(path, offset, duration, chunk)
-            text = transcribe_file(chunk, settings)
-            result.extend(_timed_paragraphs(text, offset, duration))
-            offset += duration
-            processed = offset
-            payload = json.dumps(result, ensure_ascii=False)
-            if not db.checkpoint(rec_id, processed, payload):
-                raise InterruptedError
+        with tempfile.TemporaryDirectory(prefix="recorder-sf-", dir=temp_root) as tmp:
+            offset = processed
+            while offset < total_duration:
+                if stopping.is_set():
+                    raise InterruptedError
+                if check:
+                    check()
+                duration = min(config.PART_SECONDS, total_duration - offset)
+                chunk = os.path.join(tmp, f"chunk_{int(offset)}.m4a")
+                _slice_part(path, offset, duration, chunk)
+                text = transcribe_file(chunk, settings)
+                result.extend(_timed_paragraphs(text, offset, duration))
+                offset += duration
+                processed = offset
+                payload = json.dumps(result, ensure_ascii=False)
+                if not db.checkpoint(rec_id, processed, payload):
+                    raise InterruptedError
 
     payload = json.dumps(result, ensure_ascii=False)
     db.set_transcript_result(rec_id, "completed", payload)
