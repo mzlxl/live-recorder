@@ -8,6 +8,8 @@ from datetime import datetime
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(BASE_DIR, "storage", "recorder.db")
 STORAGE_DIR = os.path.join(BASE_DIR, "storage", "recordings")
+# 录音库只展示最近 5000 条，避免深分页拖慢查询。
+RECORDINGS_VIEW_LIMIT = 5000
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(STORAGE_DIR, exist_ok=True)
@@ -221,7 +223,7 @@ def delete_task(task_id):
 
 
 # ---------- 产物 CRUD ----------
-def list_recordings(task_id=None, limit=None):
+def list_recordings(task_id=None, limit=None, offset=0):
     query = """SELECT r.*, t.name AS task_name, x.status AS transcript_status,
                       COALESCE(x.transcript_chars,0) AS transcript_chars,
                       COALESCE(x.transcript_size,0) AS transcript_size
@@ -231,10 +233,18 @@ def list_recordings(task_id=None, limit=None):
         where, args = (" WHERE r.task_id=?", (task_id,)) if task_id is not None else ("", ())
         query += where + " ORDER BY r.id DESC"
         if limit is not None:
-            query += " LIMIT ?"
-            args += (limit,)
+            query += " LIMIT ? OFFSET ?"
+            args += (limit, max(0, offset))
         rows = c.execute(query, args).fetchall()
     return [dict(r) for r in rows]
+
+
+def count_recordings(task_id=None):
+    """返回录音库可见条数：按任务筛选后最多 RECORDINGS_VIEW_LIMIT 条。"""
+    with _conn() as c:
+        where, args = (" WHERE task_id=?", (task_id,)) if task_id is not None else ("", ())
+        total = c.execute("SELECT COUNT(*) FROM recordings" + where, args).fetchone()[0]
+    return min(total, RECORDINGS_VIEW_LIMIT)
 
 
 def create_recording(task_id):

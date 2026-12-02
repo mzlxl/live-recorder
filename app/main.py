@@ -371,6 +371,25 @@ def api_recordings(task_id: Optional[int] = None):
     return processing.attach([with_file_info(r) for r in db.list_recordings(task_id)])
 
 
+@app.get("/api/recordings/page")
+def api_recordings_page(task_id: Optional[int] = None, page: int = 1, page_size: int = 20):
+    if page < 1 or page_size not in (20, 50, 100):
+        raise HTTPException(400, "分页参数无效")
+    offset = (page - 1) * page_size
+    total = db.count_recordings(task_id)
+    rows = (
+        db.list_recordings(task_id, limit=min(page_size, total - offset), offset=offset)
+        if offset < total
+        else []
+    )
+    return {
+        "items": processing.attach([with_file_info(r) for r in rows]),
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
 @app.get("/api/recordings/{rec_id}")
 def api_recording(rec_id: int):
     rec = db.get_recording(rec_id)

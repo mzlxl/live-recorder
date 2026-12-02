@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=knowledge-markdown" />
+    <link rel="stylesheet" href="style.css?v=recording-pagination" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -122,12 +122,26 @@
             </div>
           </div>
           <div id="bulk-bar" hidden>
-            <label class="check"><input type="checkbox" id="bulk-all" />全选当前列表</label>
+            <label class="check"><input type="checkbox" id="bulk-all" />全选本页</label>
             <span id="bulk-count" role="status"></span>
             <button type="button" class="danger" id="bulk-delete" disabled>删除所选</button>
           </div>
           <div id="bulk-report" role="status" hidden></div>
           <div id="recording-list"></div>
+          <div id="pagination" class="pagination" hidden>
+            <div class="page-size">
+              <span>每页</span>
+              <button type="button" class="choice" id="page-size" aria-label="每页显示条数">20 条</button>
+            </div>
+            <span id="page-info" class="page-info"></span>
+            <nav class="page-nav" aria-label="录音库分页">
+              <button type="button" id="page-first" aria-label="第一页" title="第一页">«</button>
+              <button type="button" id="page-prev" aria-label="上一页" title="上一页">‹</button>
+              <strong id="page-current" aria-live="polite"></strong>
+              <button type="button" id="page-next" aria-label="下一页" title="下一页">›</button>
+              <button type="button" id="page-last" aria-label="最后一页" title="最后一页">»</button>
+            </nav>
+          </div>
         </div>
       </section>
       <section id="page-knowledge" class="collection knowledge-page" hidden>
@@ -408,8 +422,8 @@
     </dialog>
     <div class="toast" id="toast" role="status"></div>
     <script src="controls.js?v=workspace-cleanup"></script>
-    <script src="library.js?v=scheduled-cleanup"></script>
+    <script src="library.js?v=recording-pagination"></script>
     <script src="knowledge.js?v=markdown"></script>
-    <script src="app.js?v=processing-stages"></script>
+    <script src="app.js?v=recording-pagination"></script>
   </body>
 </html>

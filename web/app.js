@@ -46,6 +46,9 @@ const transcriptStates = {
 };
 let tasks = [],
   records = [],
+  recordingPage = 1,
+  recordingPageSize = 20,
+  recordingTotal = 0,
   editing,
   reading,
   readerState,
@@ -346,13 +349,20 @@ async function refresh() {
   const current = ++revision;
   if (tab === "knowledge") return;
   const filter = $("#filter-task").value;
+  const recordingQuery =
+    "recordings/page?" +
+    new URLSearchParams({
+      ...(filter ? { task_id: filter } : {}),
+      page: recordingPage,
+      page_size: recordingPageSize,
+    });
   try {
     const [all, data] = await Promise.all([
       api("tasks"),
       tab === "dashboard"
         ? api("dashboard")
         : tab === "recordings"
-          ? api("recordings" + (filter ? "?task_id=" + encodeURIComponent(filter) : ""))
+          ? api(recordingQuery)
           : selectedTask
             ? api("recordings?task_id=" + selectedTask)
             : Promise.resolve([]),
@@ -416,8 +426,15 @@ async function refresh() {
           empty("audio", "暂无录音", "录制结束后，可在这里收听录音并阅读文稿。"),
       );
     } else {
-      records = data;
+      records = data.items;
+      recordingTotal = data.total;
+      const lastPage = Math.max(1, Math.ceil(recordingTotal / recordingPageSize));
+      if (recordingPage > lastPage) {
+        recordingPage = lastPage;
+        return refresh();
+      }
       renderLibrary();
+      renderPagination();
     }
     if (tab !== "tasks" && reading) {
       const latest = records.find((r) => r.id === reading.id);
@@ -1141,6 +1158,7 @@ document.addEventListener("keydown", (e) => {
 });
 $("#filter-task").onchange = () => {
   resetBulk();
+  recordingPage = 1;
   records = [];
   renderLibrary();
   refresh();

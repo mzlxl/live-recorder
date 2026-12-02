@@ -36,6 +36,30 @@ function renderLibrary() {
   );
 }
 
+function renderPagination() {
+  const bar = $("#pagination");
+  bar.hidden = recordingTotal === 0;
+  if (bar.hidden) return;
+  const lastPage = Math.max(1, Math.ceil(recordingTotal / recordingPageSize));
+  setChoices(
+    $("#page-size"),
+    [
+      [20, "20 条"],
+      [50, "50 条"],
+      [100, "100 条"],
+    ],
+    recordingPageSize,
+  );
+  $("#page-info").textContent =
+    "共 " + recordingTotal + " 条录音" +
+    (recordingTotal >= 5000 ? " · 仅显示最近 5000 条" : "");
+  $("#page-current").textContent = "第 " + recordingPage + " / " + lastPage + " 页";
+  $("#page-first").disabled = recordingPage <= 1;
+  $("#page-prev").disabled = recordingPage <= 1;
+  $("#page-next").disabled = recordingPage >= lastPage;
+  $("#page-last").disabled = recordingPage >= lastPage;
+}
+
 function resetBulk() {
   bulkMode = false;
   marked.clear();
@@ -122,6 +146,24 @@ function initLibrary() {
     if (e.target.checked) for (const rec of records.filter(canSelect)) marked.add(rec.id);
     renderLibrary();
   };
+  const goToPage = (page) => {
+    const lastPage = Math.max(1, Math.ceil(recordingTotal / recordingPageSize));
+    const next = Math.max(1, Math.min(page, lastPage));
+    if (next === recordingPage) return;
+    recordingPage = next;
+    resetBulk();
+    refresh();
+  };
+  $("#page-size").onchange = (e) => {
+    recordingPageSize = Number(e.target.value);
+    recordingPage = 1;
+    resetBulk();
+    refresh();
+  };
+  $("#page-first").onclick = () => goToPage(1);
+  $("#page-prev").onclick = () => goToPage(recordingPage - 1);
+  $("#page-next").onclick = () => goToPage(recordingPage + 1);
+  $("#page-last").onclick = () => goToPage(Math.ceil(recordingTotal / recordingPageSize) || 1);
   $("#recording-list").onchange = (e) => {
     if (!e.target.matches("[data-mark]")) return;
     const id = Number(e.target.dataset.mark);

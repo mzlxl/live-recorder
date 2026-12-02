@@ -205,6 +205,50 @@ def verify(page, url, engine):
     assert not errors, errors
 
 
+def verify_pagination(page, url, engine):
+    task = db.create_task("分页验收 " + engine, PROFILE)
+    for _ in range(25):
+        add_record(task)
+    base = "/api/recordings/page?task_id=" + str(task)
+    first = page.request.get(url + base).json()
+    assert (first["page"], first["page_size"], first["total"]) == (1, 20, 25)
+    assert len(first["items"]) == 20
+    assert len(page.request.get(url + base + "&page=2").json()["items"]) == 5
+    assert len(page.request.get(url + base + "&page_size=50").json()["items"]) == 25
+    assert page.request.get(url + base + "&page=3").json()["items"] == []
+    assert page.request.get(url + base + "&page_size=7").status == 400
+
+    page.locator("[data-tab=recordings]").click()
+    pick(page, page.locator("#filter-task"), "分页验收 " + engine)
+    expect(page.locator("#page-info")).to_contain_text("共 25 条录音")
+    expect(page.locator("#page-current")).to_have_text("第 1 / 2 页")
+    assert page.locator("#recording-list .row").count() == 20
+    expect(page.locator("#page-prev")).to_be_disabled()
+    page.locator("#page-next").click()
+    expect(page.locator("#page-current")).to_have_text("第 2 / 2 页")
+    assert page.locator("#recording-list .row").count() == 5
+    pick(page, page.locator("#page-size"), "50 条")
+    expect(page.locator("#page-current")).to_have_text("第 1 / 1 页")
+    assert page.locator("#recording-list .row").count() == 25
+    expect(page.locator("#page-next")).to_be_disabled()
+
+    capped_task = db.create_task("分页上限 " + engine, PROFILE)
+    with db._conn() as conn:
+        conn.executemany(
+            "INSERT INTO recordings(task_id,start_time,status) VALUES(?,?,'completed')",
+            [(capped_task, db.now_str()) for _ in range(5001)],
+        )
+    capped = page.request.get(url + f"/api/recordings/page?task_id={capped_task}").json()
+    assert capped["total"] == 5000 and len(capped["items"]) == 20
+    last = page.request.get(url + f"/api/recordings/page?task_id={capped_task}&page=250").json()
+    assert len(last["items"]) == 20
+    beyond = page.request.get(url + f"/api/recordings/page?task_id={capped_task}&page=251").json()
+    assert beyond["items"] == []
+    pick(page, page.locator("#filter-task"), "分页上限 " + engine)
+    expect(page.locator("#page-info")).to_contain_text("仅显示最近 5000 条")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         for name, width in (("chromium", 1440), ("webkit", 375), ("firefox", 320)):
@@ -218,5 +262,6 @@ if __name__ == "__main__":
                 )
                 verify_auth(page, url)
                 verify(page, url, name)
+                verify_pagination(page, url, name)
                 browser.close()
-                print(f"PASS {name} {width}px 单删、批删、保留文稿、筛选、取消、跳过和清理设置", flush=True)
+                print(f"PASS {name} {width}px 单删、批删、保留文稿、筛选、分页和清理设置", flush=True)
