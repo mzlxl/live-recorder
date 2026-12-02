@@ -108,14 +108,21 @@ def transcribe_file(path, settings, timeout=300):
 
 
 def _slice_part(file_path, offset, duration, target):
-    """用 ffmpeg stream copy 切出单个 1 小时分片，避免重编码耗时。"""
-    cmd = [detect_ffmpeg() or "ffmpeg", "-y", "-v", "error", "-nostdin",
-           "-ss", str(offset), "-i", file_path, "-t", str(duration),
-           "-c", "copy", "-avoid_negative_ts", "make_zero", target]
-    result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
-    if result.returncode or not os.path.isfile(target) or os.path.getsize(target) == 0:
-        raise ValueError("音频分片失败：" + (result.stderr or "").strip()[-200:])
-    return os.path.getsize(target)
+    """切出单个分片：优先 stream copy，失败时降级为 AAC 重编码。"""
+    ffmpeg = detect_ffmpeg() or "ffmpeg"
+    commands = [
+        [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset), "-i", file_path,
+         "-t", str(duration), "-c", "copy", "-avoid_negative_ts", "make_zero", target],
+        [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset), "-i", file_path,
+         "-t", str(duration), "-vn", "-c:a", "aac", "-b:a", "128k", target],
+    ]
+    errors = []
+    for cmd in commands:
+        result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
+        if result.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0:
+            return os.path.getsize(target)
+        errors.append((result.stderr or "").strip()[-200:])
+    raise ValueError("音频分片失败：" + " / ".join(errors))
 
 
 def recognize(rec_id, stopping, check=None):
