@@ -56,23 +56,30 @@ _START_JS = """() => {
         .find(m => MediaRecorder.isTypeSupported(m)) || '';
     const rec = new MediaRecorder(dest.stream, mime ? {mimeType: mime} : undefined);
     let pending = Promise.resolve();
+    let chunkErrors = 0;
+    const sendChunk = (data) => new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onerror = () => { chunkErrors++; resolve(); };
+        reader.onload = () => {
+            const value = String(reader.result || '');
+            const comma = value.indexOf(',');
+            // 单片失败只计数，绝不把 promise 链变成 rejected（否则后续分片永远停发）
+            Promise.resolve(window.__lrChunk(value.slice(comma + 1)))
+                .catch(() => { chunkErrors++; })
+                .then(resolve, resolve);
+        };
+        reader.readAsDataURL(data);
+    });
     rec.ondataavailable = (e) => {
         if (!e.data || !e.data.size) return;
-        pending = pending.then(() => new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onerror = reject;
-            reader.onload = () => {
-                const value = String(reader.result || '');
-                const comma = value.indexOf(',');
-                Promise.resolve(window.__lrChunk(value.slice(comma + 1))).then(resolve, reject);
-            };
-            reader.readAsDataURL(e.data);
-        }));
+        pending = pending.then(() => sendChunk(e.data), () => sendChunk(e.data));
     };
     rec.start(1000);
     if (ctx.state === 'suspended') ctx.resume();
     const scan = setInterval(() => document.querySelectorAll('video,audio').forEach(connect), 1200);
-    window.__lrCapture = {ctx, dest, rec, observer, count, scan, drained: () => pending};
+    window.__lrCapture = {ctx, dest, rec, observer, count, scan,
+                          drained: () => pending,
+                          errors: () => chunkErrors};
     return {mime: rec.mimeType, elements: count};
 }"""
 
@@ -202,6 +209,7 @@ class BrowserAudioCapture:
         self._returncode = None
         self._error = ""
         self._chunks = 0
+        self.last_chunk_at = time.monotonic()
         self._paused = False
 
     def _on_chunk(self, _source, data_b64):
@@ -215,6 +223,7 @@ class BrowserAudioCapture:
             self._raw.write(data)
             self._raw.flush()
             self._chunks += 1
+            self.last_chunk_at = time.monotonic()
 
     def start(self):
         self.page.expose_binding(self._binding, self._on_chunk)

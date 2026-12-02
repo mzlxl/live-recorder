@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-import getpass
 import json
 import os
 import shlex
@@ -63,14 +62,26 @@ def main():
     base = p["api_url"].rstrip("/")
     password = os.environ.get("RECORDER_DEPLOY_PASSWORD", "")
     username = p.get("username", "")
+    auth_file = Path(p["auth_file"]).expanduser()
     if not username:
-        auth_file = Path(p["auth_file"]).expanduser()
         try:
             username = json.loads(auth_file.read_text(encoding="utf-8"))["username"]
         except Exception as exc:
             raise SystemExit("[停录守卫] 无法从 %s 读取用户名：%s；请用 --username 指定" % (auth_file, exc))
+    if not password:
+        env_file = auth_file.parent / ".env"
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    if key.strip() == "RECORDER_DEPLOY_PASSWORD":
+                        password = value.strip().strip('"').strip("'")
+                        break
+        except Exception as exc:
+            raise SystemExit("[停录守卫] 无法从 %s 读取 RECORDER_DEPLOY_PASSWORD：%s" % (env_file, exc))
     if not username or not password:
-        raise SystemExit("[停录守卫] 缺少管理员凭据：请用 --username/--password 或 RECORDER_DEPLOY_USERNAME/RECORDER_DEPLOY_PASSWORD 提供；.auth.json 只有密码哈希，无法还原密码")
+        raise SystemExit("[停录守卫] 缺少管理员凭据：请在服务器 %s 中设置 RECORDER_DEPLOY_PASSWORD，或用 --password 提供；.auth.json 只有密码哈希，无法还原密码" % (auth_file.parent / ".env"))
 
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
@@ -260,14 +271,10 @@ def guard_recordings(remote, args: argparse.Namespace, mode: str) -> None:
         return
 
     password = args.password
-    if not password and sys.stdin.isatty():
-        try:
-            password = getpass.getpass("部署前停止录制需要管理员密码：")
-        except EOFError:
-            password = ""
+    # 密码留空时由服务器守卫从部署目录 .env 的 RECORDER_DEPLOY_PASSWORD 自动读取；
+    # 这样本地无需输入，也避免在命令行历史中留下明文。
     if not password:
-        raise DeployError("缺少管理员密码：请用 --password 或 RECORDER_DEPLOY_PASSWORD 提供；"
-                          ".auth.json 只保存密码哈希，无法还原密码（加 --force 可跳过）")
+        print("[停录守卫] 本地未提供密码，将由服务器从 .env 的 RECORDER_DEPLOY_PASSWORD 读取。", flush=True)
 
     parts = urlsplit(args.health_url)
     api_url = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else args.health_url.rsplit("/", 1)[0]

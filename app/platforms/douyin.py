@@ -53,14 +53,29 @@ class DouyinPlatform(BasePlatform):
         return page.url
 
     def live_still_on(self, page) -> bool:
+        """判断是否仍在直播。
+
+        直播间 body 同时包含弹幕、礼物提示和推荐位，里面出现「直播已结束」等字样
+        并不代表当前主播下播。只有页面已没有正在播放的视频，且出现下播文案时
+        才判定结束，避免弹幕误伤把正在进行的录制停掉。
+        """
         try:
-            body = page.locator("body").inner_text(timeout=5000)
+            state = page.evaluate(
+                """() => {
+                    const v = document.querySelector('video');
+                    return {
+                        hasVideo: !!v,
+                        playing: !!(v && !v.paused && !v.ended && v.readyState > 2),
+                        body: document.body ? document.body.innerText : ''
+                    };
+                }"""
+            )
         except Exception:
             return True  # 读不到就继续，避免误停
-        for kw in self.LIVE_END_KEYWORDS:
-            if kw in body:
-                return False
-        return True
+        body = state.get("body") or ""
+        if not any(kw in body for kw in self.LIVE_END_KEYWORDS):
+            return True
+        return not state.get("playing")
 
     def _ensure_playing(self, page):
         """确保直播间视频在播放且声音开启。"""

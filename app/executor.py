@@ -482,10 +482,16 @@ def _do_record(task):
             }
             start_ts = time.time()  # 录制计时从录音启动后开始
 
-            # 5) 轮询：停止请求 / 超时 / 时间窗口结束 / 下播
+            # 5) 轮询：停止请求 / 超时 / 时间窗口结束 / 下播 / 采集失效
+            stop_reason = "未知"
+            capture_failed = False
+            end_votes = 0
+            last_chunk_count = getattr(ffmpeg_proc, "_chunks", None)
+            last_chunk_at = time.monotonic()
             while ffmpeg_proc.poll() is None:
                 st = _run_state.get(task_id, {})
                 if st.get("stop"):
+                    stop_reason = "手动停止"
                     break
                 # 浏览器采集的 page.evaluate 必须在录制线程调用，不能由 API 线程直接调用
                 if st.get("sync_capture") and _is_custom_capture(ffmpeg_proc):
@@ -501,11 +507,34 @@ def _do_record(task):
                             pass
                     st["sync_capture"] = False
                 if time.time() - start_ts > config.MAX_RECORD_DURATION:
+                    stop_reason = "达到最大录制时长"
                     break
                 if not in_time_range(task):
+                    stop_reason = "超出任务扫描时间窗口"
                     break
-                if not st.get("paused") and not platform.live_still_on(page):
-                    break
+                # 浏览器分片长时间不增长说明采集已失效，否则会产出莫名其妙的短录音
+                if config.AUDIO_STALL_TIMEOUT > 0 and hasattr(ffmpeg_proc, "last_chunk_at"):
+                    now_mono = time.monotonic()
+                    chunk_count = getattr(ffmpeg_proc, "_chunks", 0)
+                    if chunk_count != last_chunk_count:
+                        last_chunk_count = chunk_count
+                        last_chunk_at = now_mono
+                    elif now_mono - last_chunk_at > config.AUDIO_STALL_TIMEOUT:
+                        stop_reason = "音频分片停滞超过 %ss" % config.AUDIO_STALL_TIMEOUT
+                        capture_failed = True
+                        break
+                if not st.get("paused"):
+                    if platform.live_still_on(page):
+                        end_votes = 0
+                    else:
+                        end_votes += 1
+                        if end_votes < config.LIVE_END_CONFIRMATIONS:
+                            logging.getLogger("uvicorn.error").warning(
+                                "录音 %s 疑似下播（%d/%d），继续观察",
+                                rec_id, end_votes, config.LIVE_END_CONFIRMATIONS)
+                    if end_votes >= config.LIVE_END_CONFIRMATIONS:
+                        stop_reason = "连续检测到下播"
+                        break
                 # 分段等待，让暂停/恢复/停止请求及时生效
                 deadline = time.monotonic() + config.POLL_INTERVAL
                 while time.monotonic() < deadline:
@@ -513,6 +542,10 @@ def _do_record(task):
                     if st.get("stop") or st.get("sync_capture"):
                         break
                     time.sleep(min(0.5, config.POLL_INTERVAL))
+
+            if stop_reason == "未知" and ffmpeg_proc.poll() is not None:
+                stop_reason = "采集进程提前退出"
+            logging.getLogger("uvicorn.error").info("录音 %s 停止原因：%s", rec_id, stop_reason)
 
             # 6) 优雅停止：Windows 下 terminate() 是硬杀，MP4 来不及写 moov 头会变空文件
             _run_state[task_id]["stop"] = True
@@ -559,6 +592,11 @@ def _do_record(task):
 
             duration = int(time.time() - start_ts)
             size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+            if capture_failed:
+                detail = "音频采集中断：" + stop_reason
+                db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail, attempt=attempt)
+                browser.close()
+                return "录制失败：" + detail
             if size == 0 or ffmpeg_proc.poll() not in (0, None):
                 detail = stderr_text if (capture and stderr_text) else _ffmpeg_error_hint(stderr_text, recorder)
                 db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail, attempt=attempt)

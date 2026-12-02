@@ -76,6 +76,10 @@ def siliconflow_settings():
 MAX_RECORD_DURATION = int(os.environ.get("RECORDER_MAX_DURATION", str(12 * 3600)))
 # 录制中轮询下播的间隔（秒）
 POLL_INTERVAL = int(os.environ.get("RECORDER_POLL_INTERVAL", "30"))
+# 连续多少次检测到下播才真正停止，避免弹幕/推荐位里的关键词造成误停
+LIVE_END_CONFIRMATIONS = max(1, int(os.environ.get("RECORDER_LIVE_END_CONFIRMATIONS", "2")))
+# 浏览器音频分片长时间未增长时视为采集失效（秒）。0 表示关闭该检查
+AUDIO_STALL_TIMEOUT = int(os.environ.get("RECORDER_AUDIO_STALL_TIMEOUT", "300"))
 # 最大并发录制数：每路独立浏览器/采集器，超过上限直接拒绝
 MAX_CONCURRENT_RECORDINGS = max(1, int(os.environ.get("RECORDER_MAX_CONCURRENT", "3")))
 
