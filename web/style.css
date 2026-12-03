@@ -1090,14 +1090,20 @@ fieldset.delete-mode {
 }
 .meta-lines {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
 }
 .meta-line {
   display: inline-flex;
   align-items: baseline;
   gap: 5px;
   white-space: nowrap;
+}
+.meta-line + .meta-line::before {
+  content: "·";
+  margin: 0 6px;
+  color: var(--muted);
 }
 .meta-label {
   color: var(--muted);

@@ -208,16 +208,22 @@ function liveElapsed(r) {
   if (task && task.paused_at) seconds -= Date.now() / 1000 - Number(task.paused_at);
   return duration(Math.max(0, seconds));
 }
-function recordMetaLines(r, transcript = r) {
-  const first = '<span class="meta-line"><span class="meta-label">开始</span>' +
-    esc(r.start_time || "—") +
-    '</span><span class="meta-line"><span class="meta-label">已录制</span>' +
-    '<strong class="live-time">' + esc(liveElapsed(r)) + "</strong></span>";
-  const second = '<span class="meta-line">' +
-    (isTranscriptOnly(r) ? "音频已删除" : esc(size(r.file_size))) +
-    ' · ' + esc((transcript.transcript_chars || 0).toLocaleString()) + ' 字 · 文稿 ' +
-    esc(size(transcript.transcript_size)) + "</span>";
-  return '<span class="meta-lines">' + first + second + "</span>";
+function recordMetaLines(r, transcript = r, includeEnd = false) {
+  const parts = [
+    '<span class="meta-line"><span class="meta-label">开始</span>' +
+      esc(r.start_time || "—") + "</span>",
+    '<span class="meta-line"><span class="meta-label">录制时长</span>' +
+      '<strong class="live-time">' + esc(liveElapsed(r)) + "</strong></span>",
+    '<span class="meta-line">' +
+      (isTranscriptOnly(r) ? "音频已删除" : esc(size(r.file_size))) +
+      ' · ' + esc((transcript.transcript_chars || 0).toLocaleString()) + ' 字 · 文稿 ' +
+      esc(size(transcript.transcript_size)) + "</span>",
+  ];
+  if (includeEnd && r.end_time) {
+    parts.push('<span class="meta-line"><span class="meta-label">结束</span>' +
+      esc(r.end_time) + "</span>");
+  }
+  return '<span class="meta-lines">' + parts.join("") + "</span>";
 }
 function recordingLabel(r) {
   if (isTranscriptOnly(r)) return "仅保留文稿";
@@ -789,9 +795,7 @@ function updateProcessing(latest) {
   if (changed && $("#processing-history").open) loadProcessingHistory(reading);
 }
 function renderRecordMeta(r, transcript = r) {
-  $("#record-meta").innerHTML = recordMetaLines(r, transcript) +
-    (r.end_time ? '<span class="meta-line"><span class="meta-label">结束</span>' +
-      esc(r.end_time) + "</span>" : "");
+  $("#record-meta").innerHTML = recordMetaLines(r, transcript, true);
 }
 let pendingTranscript = null;
 async function loadTranscript() {
