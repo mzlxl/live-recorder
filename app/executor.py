@@ -237,6 +237,23 @@ def is_paused(task_id):
     return bool(s and s["paused"])
 
 
+def paused_since(task_id):
+    """当前暂停开始的 Unix 秒，供前端精确扣除暂停时段。"""
+    s = _run_state.get(task_id)
+    return s.get("paused_wall") if s and s.get("paused") else None
+
+
+def _settle_pause(s):
+    """把本次暂停时长落库，供前端按开始时间实时计算已录制时长。"""
+    paused_at = s.pop("paused_at", None)
+    if paused_at:
+        seconds = time.monotonic() - paused_at
+        if s.get("rec_id"):
+            db.add_paused_seconds(s["rec_id"], seconds)
+        s["segment_paused"] = s.get("segment_paused", 0) + seconds
+    s["paused"] = False
+
+
 def pause_task(task_id):
     s = _run_state.get(task_id)
     if not s or s["paused"] or s["stop"]:
@@ -249,6 +266,8 @@ def pause_task(task_id):
     # 浏览器/回环采集的 page.evaluate 只能在录制线程调用，交由主循环执行
     s["sync_capture"] = True
     s["paused"] = True
+    s["paused_at"] = time.monotonic()
+    s["paused_wall"] = time.time()
     return True
 
 
@@ -262,7 +281,7 @@ def resume_task(task_id):
         except Exception:
             return False
     s["sync_capture"] = True
-    s["paused"] = False
+    _settle_pause(s)
     return True
 
 
@@ -278,7 +297,7 @@ def stop_task(task_id):
             except Exception:
                 pass
         s["sync_capture"] = True
-        s["paused"] = False
+        _settle_pause(s)
     return True
 
 
@@ -352,6 +371,90 @@ def start_recording(task):
     threading.Thread(target=_record_reserved, args=(task,), daemon=True).start()
 
 
+def _segment_path(stem, index):
+    return os.path.join(config.STORAGE_DIR, f"{stem}_segment{index:03d}.m4a")
+
+
+def _rotate_segment(task_id):
+    """封存当前段并启动下一段；返回 (proc, capture) 供主循环继续轮询。
+
+    浏览器采集先重启采集再后台转码，避免转码期间漏录；系统音/回环则在 ffmpeg
+    写完当前文件后立即换到新文件。失败只记录日志，不中断录制主流程。
+    """
+    st = _run_state.get(task_id)
+    if not st or st.get("stop"):
+        return None, None
+    rec_id = st["rec_id"]
+    index = int(st.get("segment_index", 0))
+    offset = float(st.get("segment_offset", 0))
+    elapsed = max(0.0, time.monotonic() - st["segment_start"] - float(st.get("segment_paused", 0)))
+    stem = Path(st["base_out_path"]).stem
+    part_path = _segment_path(stem, index)
+    next_out = _segment_path(stem, index + 1)
+    ffmpeg_bin = st["ffmpeg_bin"]
+    proc = st["proc"]
+    capture = st.get("capture")
+
+    def register(path, duration):
+        try:
+            size = os.path.getsize(path) if os.path.isfile(path) else 0
+            if size <= 0:
+                return
+            db.upsert_part(rec_id, index, path, offset, elapsed, size, ready=1)
+            if db.queue_part_transcript(rec_id, index):
+                logging.getLogger("uvicorn.error").info("录音 %s 第 %s 段已完成，转写已排队", rec_id, index + 1)
+        except Exception:
+            logging.exception("录音 %s 第 %s 段落库失败", rec_id, index + 1)
+
+    if isinstance(proc, BrowserAudioCapture):
+        raw_dir = Path(config.STORAGE_DIR).parent / "capture_raw"
+        next_raw = str(raw_dir / (Path(next_out).stem + ".webm"))
+        proc.rotate(part_path, next_raw, lambda path, duration, size: register(path, duration))
+        st["raw_path"] = next_raw
+        new_proc, new_capture = proc, proc
+    elif getattr(proc, "is_loopback", False):
+        old_out = st["out_path"]
+        proc._stop.set()
+        try:
+            proc.communicate(timeout=12)
+        except Exception:
+            proc.kill()
+        register(old_out, elapsed)
+        new_capture = LoopbackCapture(ffmpeg_bin, next_out)
+        new_capture.start()
+        new_proc = new_capture
+    else:
+        old_out = st["out_path"]
+        if proc.poll() is None:
+            try:
+                if st.get("paused"):
+                    _resume_process(proc)
+                proc.stdin.write(b"q\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=12)
+        except Exception:
+            proc.kill()
+            proc.wait()
+        register(old_out, elapsed)
+        new_proc = subprocess.Popen(
+            st["recorder"].ffmpeg_cmd(next_out, ffmpeg_bin),
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        new_capture = None
+
+    st["proc"] = new_proc
+    st["capture"] = new_capture
+    st["out_path"] = next_out
+    st["segment_index"] = index + 1
+    st["segment_offset"] = offset + elapsed
+    st["segment_start"] = time.monotonic()
+    st["segment_paused"] = 0
+    return new_proc, new_capture
+
+
 def _build_parts(rec_id, file_path, duration):
     """保存成功后按 1 小时把整体录音切成物理分片，供云端转录逐片上传。
 
@@ -384,6 +487,36 @@ def _build_parts(rec_id, file_path, duration):
             _db.replace_parts(rec_id, parts)
     except Exception:
         logging.exception("录音 %s 生成分片失败", rec_id)
+
+
+def _merge_parts(rec_id, parts, target, ffmpeg_bin):
+    """把已分段的文件合并为完整录音，供播放器与历史回听继续使用。"""
+    if not parts or not ffmpeg_bin:
+        return False
+    listing = target + ".concat.txt"
+    try:
+        with open(listing, "w", encoding="utf-8") as fh:
+            for part in parts:
+                path = str(Path(part["file_path"]).resolve()).replace("\\", "/").replace("'", "'\\''")
+                fh.write("file '" + path + "'\n")
+        result = subprocess.run(
+            [ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+             "-i", listing, "-c", "copy", "-movflags", "+faststart", target],
+            capture_output=True, timeout=300,
+        )
+        ok = result.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0
+        if not ok:
+            logging.getLogger("uvicorn.error").warning(
+                "录音 %s 合并分段失败：%s", rec_id, (result.stderr or b"").decode("utf-8", "replace")[-200:])
+        return ok
+    except Exception:
+        logging.exception("录音 %s 合并分段异常", rec_id)
+        return False
+    finally:
+        try:
+            os.remove(listing)
+        except OSError:
+            pass
 
 
 def _ffmpeg_error_hint(stderr_text, recorder):
@@ -477,8 +610,12 @@ def _do_record(task):
                 ffmpeg_proc = capture
             _run_state[task_id] = {
                 "proc": ffmpeg_proc, "paused": False, "stop": False,
-                "rec_id": rec_id, "out_path": out_path, "capture": capture,
+                "rec_id": rec_id, "out_path": out_path, "base_out_path": out_path,
+                "ffmpeg_bin": ffmpeg_bin, "recorder": recorder,
+                "capture": capture, "raw_path": raw_path if not system_audio else None,
                 "sync_capture": False, "capture_paused": False,
+                "segment_start": time.monotonic(), "segment_index": 0,
+                "segment_offset": 0.0, "segment_paused": 0.0,
             }
             start_ts = time.time()  # 录制计时从录音启动后开始
 
@@ -493,6 +630,18 @@ def _do_record(task):
                 if st.get("stop"):
                     stop_reason = "手动停止"
                     break
+                # 每小时封存一段并立即开始下一段，已保存的段可边录边转
+                if (not st.get("paused") and st.get("segment_start")
+                        and time.monotonic() - st["segment_start"] >= config.PART_SECONDS):
+                    try:
+                        ffmpeg_proc, capture = _rotate_segment(task_id)
+                        st = _run_state.get(task_id, {})
+                        out_path = st["out_path"]
+                        last_chunk_count = getattr(ffmpeg_proc, "_chunks", None)
+                        last_chunk_at = time.monotonic()
+                    except Exception:
+                        logging.exception("录音 %s 分段失败，继续当前录制", rec_id)
+                        st["segment_start"] = time.monotonic()
                 # 浏览器采集的 page.evaluate 必须在录制线程调用，不能由 API 线程直接调用
                 if st.get("sync_capture") and _is_custom_capture(ffmpeg_proc):
                     want = bool(st.get("paused"))
@@ -566,6 +715,7 @@ def _do_record(task):
             if isinstance(capture, BrowserAudioCapture):
                 capture.on_flushed = saving
                 capture.save_heartbeat = heartbeat
+                capture.wait_rotations()
             stderr_text = ""
             _custom_capture = (getattr(ffmpeg_proc, "is_browser_capture", False)
                                or getattr(ffmpeg_proc, "is_loopback", False))
@@ -603,12 +753,29 @@ def _do_record(task):
                 browser.close()
                 return "录制失败：" + detail
             # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
-            duration = capture.saved_duration if isinstance(capture, BrowserAudioCapture) else audio_duration(ffmpeg_bin, out_path)
-            if db.finish_recording(rec_id, out_path, duration, size, status="completed", attempt=attempt):
-                _build_parts(rec_id, out_path, duration)
-                if raw_path:
+            final_duration = (capture.saved_duration if isinstance(capture, BrowserAudioCapture)
+                              else audio_duration(ffmpeg_bin, out_path))
+            live_state = _run_state.get(task_id, {})
+            segmented = int(live_state.get("segment_index", 0)) > 0
+            total_offset = float(live_state.get("segment_offset", 0))
+            duration = int(total_offset + float(final_duration or 0)) if segmented else int(final_duration or 0)
+            final_path, final_size = out_path, size
+            if segmented:
+                db.upsert_part(rec_id, live_state["segment_index"], out_path, total_offset,
+                               final_duration, size, ready=1)
+                merged = live_state["base_out_path"]
+                if _merge_parts(rec_id, db.list_parts(rec_id), merged, ffmpeg_bin):
+                    final_path, final_size = merged, os.path.getsize(merged)
+            if db.finish_recording(rec_id, final_path, duration, final_size, status="completed", attempt=attempt):
+                if segmented:
+                    db.queue_part_transcript(rec_id, live_state["segment_index"])
+                    db.finish_partial_transcript(rec_id)
+                else:
+                    _build_parts(rec_id, out_path, duration)
+                current_raw = live_state.get("raw_path") or raw_path
+                if current_raw:
                     try:
-                        Path(raw_path).unlink(missing_ok=True)
+                        Path(current_raw).unlink(missing_ok=True)
                     except OSError:
                         logging.exception("录音 %s 原始分片清理失败", rec_id)
             logging.getLogger("uvicorn.error").info("录音 %s 保存总耗时 %.2fs", rec_id, time.monotonic() - saving_started)
@@ -616,7 +783,7 @@ def _do_record(task):
                 browser.close()
             except Exception:
                 logging.exception("录音 %s 保存成功后的浏览器关闭失败", rec_id)
-            return f"录制完成 {duration}s / {size} 字节"
+            return f"录制完成 {duration}s / {final_size} 字节"
     except Exception as e:
         st = _run_state.pop(task_id, None)
         if st and st.get("proc"):

@@ -84,7 +84,11 @@ def statuses(row, chat_enabled, embedding_enabled, now):
     if not row["knowledge_base_id"]:
         knowledge_status = "unlinked"
     elif not ready:
-        knowledge_status = "waiting"
+        # 分段转录进行中时，已摄取段落的沉淀状态也应实时可见
+        if row["transcript_status"] == "running" and row["knowledge_status"] in ("queued", "running", "completed"):
+            knowledge_status = row["knowledge_status"]
+        else:
+            knowledge_status = "waiting"
     elif row["knowledge_status"] == "empty":
         knowledge_status = "empty"
     elif row["knowledge_status"] == "failed" or row["embedding_error"]:
@@ -265,22 +269,19 @@ def save_retry(stopping=None):
     return True
 
 
-def run_saves(stopping):
-    while not stopping.wait(2):
-        if executor.recording_requested.is_set():
-            continue
-        if executor.low_memory_slot.acquire(blocking=False):
-            try:
-                if not executor.recording_requested.is_set():
-                    save_retry(stopping)
-            except (OSError, ValueError, sqlite3.Error):
-                logging.exception("补偿保存任务执行失败")
-            finally:
-                executor.low_memory_slot.release()
+def dispatch(stopping):
+    """执行一次保存重试检查（由统一调度器调用，不自行循环）。"""
+    if stopping.is_set() or executor.recording_requested.is_set():
+        return
+    if executor.low_memory_slot.acquire(blocking=False):
+        try:
+            if not executor.recording_requested.is_set():
+                save_retry(stopping)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.exception("补偿保存任务执行失败")
+        finally:
+            executor.low_memory_slot.release()
 
 
 def start():
-    stopping = threading.Event()
-    worker = threading.Thread(target=run_saves, args=(stopping,), name="save-retries", daemon=True)
-    worker.start()
-    return stopping, worker
+    pass

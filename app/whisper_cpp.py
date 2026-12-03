@@ -57,28 +57,41 @@ def decode(path, model_file, processed):
             if proc.poll() is None:
                 proc.kill()
 
-def recognize(db_path, rec_id, model_file, attempt=None):
+def recognize(db_path, rec_id, model_file, attempt=None, part_index=None, part_path=None):
     from app import db
     from app.transcription import paragraphs
 
     db.DB_PATH = db_path
-    record = db.get_recording(rec_id)
-    if not record:
-        return
-    state = db.get_transcript(rec_id)
+    is_part = part_index is not None
+    if is_part:
+        state = db.get_part_transcript(rec_id, part_index)
+        if not state:
+            return
+        source = part_path
+        checkpoint = lambda processed, payload: db.checkpoint_part(
+            rec_id, part_index, processed, payload, attempt=attempt)
+        finish = lambda status, payload=None, error="": db.set_part_transcript_result(
+            rec_id, part_index, status, payload, error, attempt=attempt)
+    else:
+        state = db.get_transcript(rec_id)
+        source = (db.get_recording(rec_id) or {}).get("file_path")
+        checkpoint = lambda processed, payload: db.checkpoint(rec_id, processed, payload, attempt=attempt)
+        finish = lambda status, payload=None, error="": db.set_transcript_result(
+            rec_id, status, payload, error, attempt=attempt)
     result = json.loads(state["paragraphs"] or "[]")
     try:
-        for segments, processed in decode(record["file_path"], model_file, state["processed"]):
+        for segments, processed in decode(source, model_file, state["processed"]):
             result.extend(paragraphs(segments))
-            if not db.checkpoint(rec_id, processed, json.dumps(result, ensure_ascii=False), attempt=attempt):
+            if not checkpoint(processed, json.dumps(result, ensure_ascii=False)):
                 return
-        db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
+        finish("completed", json.dumps(result, ensure_ascii=False))
     except ModuleNotFoundError as exc:
-        db.set_transcript_result(rec_id, "failed", error=f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试", attempt=attempt)
+        finish("failed", error=f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试")
     except Exception as exc:
         logging.exception("录音 %s 轻量转写失败", rec_id)
-        db.set_transcript_result(rec_id, "failed", error=str(exc), attempt=attempt)
+        finish("failed", error=str(exc))
 
 
 if __name__ == "__main__":
-    recognize(sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else None)
+    recognize(sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else None,
+              int(sys.argv[5]) if len(sys.argv) > 5 else None, sys.argv[6] if len(sys.argv) > 6 else None)

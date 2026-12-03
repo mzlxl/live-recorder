@@ -80,6 +80,9 @@ def init():
                     WHERE id NOT IN (SELECT rowid FROM knowledge_fts);
             """)
             _fts = True
+        source_cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_sources)")}
+        if "ingested_processed" not in source_cols:
+            conn.execute("ALTER TABLE knowledge_sources ADD COLUMN ingested_processed REAL NOT NULL DEFAULT 0")
 
 
 def list_bases():
@@ -110,74 +113,101 @@ def sources(base_id):
 
 
 def ingest():
+    """增量摄取已转写内容：录制中每完成一段即可切句入库，无需等整场结束。"""
     with db._conn() as conn:
         row = conn.execute("""
-            SELECT r.id,r.knowledge_base_id,x.paragraphs FROM recordings r
+            SELECT r.id,r.knowledge_base_id,x.paragraphs,x.processed,
+                   s.ingested_processed,s.status AS source_status
+            FROM recordings r
             JOIN transcripts x ON x.recording_id=r.id
             LEFT JOIN knowledge_sources s ON s.recording_id=r.id
-            WHERE r.knowledge_base_id IS NOT NULL AND r.status='completed'
-                AND x.status='completed' AND (s.recording_id IS NULL OR (s.status='failed'
-                    AND EXISTS(SELECT 1 FROM processing_attempts a WHERE a.recording_id=r.id
-                               AND a.stage='knowledge' AND a.status='queued')
-                    AND NOT EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=r.id)))
+            WHERE r.knowledge_base_id IS NOT NULL AND r.status IN ('recording','completed')
+                AND x.status IN ('running','completed') AND x.paragraphs IS NOT NULL
+                AND (s.recording_id IS NULL
+                     OR COALESCE(s.ingested_processed,0) < COALESCE(x.processed,0)
+                     OR (s.status='failed' AND EXISTS(
+                         SELECT 1 FROM processing_attempts a WHERE a.recording_id=r.id
+                         AND a.stage='knowledge' AND a.status='queued')))
             ORDER BY r.id LIMIT 1
         """).fetchone()
         if row is None:
             return False
+        retry_failed = row["source_status"] == "failed"
+        seen = 0.0 if retry_failed else float(row["ingested_processed"] or 0)
         pieces = []
         error = ""
         try:
             for group in json.loads(row["paragraphs"] or "[]"):
                 for sentence in group:
+                    start, end = float(sentence["start"]), float(sentence["end"])
+                    if start < seen - 0.001:
+                        continue
                     phrase = transcription.simplified_text(sentence["text"]).strip()
                     if not phrase:
                         continue
-                    start, end = float(sentence["start"]), float(sentence["end"])
                     if pieces and len(pieces[-1][2]) + len(phrase) <= SEGMENT_SIZE and start - pieces[-1][1] < 20:
-                        first, _, previous = pieces[-1]
-                        pieces[-1] = (first, end, previous + " " + phrase)
+                        _, _, previous = pieces[-1]
+                        pieces[-1] = (pieces[-1][0], end, previous + " " + phrase)
                     else:
                         pieces.append((start, end, phrase))
         except (ValueError, KeyError, TypeError, AttributeError):
             pieces.clear()
             error = "原始文稿格式无效，无法建立知识索引"
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("""DELETE FROM knowledge_sources WHERE recording_id=? AND status='failed'
-                        AND EXISTS(SELECT 1 FROM processing_attempts a WHERE a.recording_id=?
-                                   AND a.stage='knowledge' AND a.status='queued')
-                        AND NOT EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=?)""",
-                     (row["id"], row["id"], row["id"]))
-        inserted = conn.execute("""
-            INSERT OR IGNORE INTO knowledge_sources(recording_id,knowledge_base_id,status,version,error)
-            SELECT r.id,r.knowledge_base_id,?,?,? FROM recordings r JOIN transcripts x ON x.recording_id=r.id
-            WHERE r.id=? AND r.status='completed' AND x.status='completed' AND x.paragraphs IS ?
-        """, ("failed" if error else "queued" if pieces else "empty",
-              sha256((row["paragraphs"] or "").encode()).hexdigest(), error,
-              row["id"], row["paragraphs"])).rowcount
-        if inserted:
-            attempt = db.begin_attempt(conn, row["id"], "knowledge")
-            if attempt is not None:
-                db.end_attempt(conn, attempt, "failed" if error else "completed", error)
+        version = sha256((row["paragraphs"] or "").encode()).hexdigest()
+        ingested = float(row["processed"] or 0)
+        if retry_failed:
+            conn.execute("DELETE FROM knowledge_segments WHERE recording_id=?", (row["id"],))
+            conn.execute("DELETE FROM knowledge_sources WHERE recording_id=?", (row["id"],))
+        if row["source_status"] is None or retry_failed:
+            conn.execute("""INSERT INTO knowledge_sources
+                            (recording_id,knowledge_base_id,status,version,error,ingested_processed)
+                            VALUES(?,?,?,?,?,?)""",
+                         (row["id"], row["knowledge_base_id"],
+                          "failed" if error else "queued" if pieces else "empty",
+                          version, error, ingested))
+        else:
+            conn.execute("""UPDATE knowledge_sources SET version=?,ingested_processed=?,error=?,
+                            status=CASE WHEN status='completed' THEN 'queued' ELSE status END
+                            WHERE recording_id=?""", (version, ingested, error, row["id"]))
+        if pieces:
             conn.executemany("INSERT INTO knowledge_segments(recording_id,start,end,text) VALUES(?,?,?,?)",
                              ((row["id"], *piece) for piece in pieces))
+        attempt = db.begin_attempt(conn, row["id"], "knowledge")
+        if attempt is not None:
+            db.end_attempt(conn, attempt, "failed" if error else "completed", error)
     return True
+
+
+_settings_cache = {"key": None, "value": None}
 
 
 def model_settings():
     keys = ("base_url", "api_key", "chat_model", "embedding_model")
-    for path in (config.MODEL_SETTINGS_FILE, Path(db.DB_PATH).with_name(".model-settings.json")):
+    paths = (config.MODEL_SETTINGS_FILE, Path(db.DB_PATH).with_name(".model-settings.json"))
+    # 基于文件修改时间缓存，避免每次刷新都重复读盘
+    signature = tuple((str(p), p.stat().st_mtime_ns) if p.exists() else (str(p), -1) for p in paths)
+    if _settings_cache["key"] == signature:
+        return _settings_cache["value"]
+    for path in paths:
         try:
             values = json.loads(path.read_text(encoding="utf-8"))
             settings = {key: values.get(key, "") for key in keys}
             if not all(isinstance(value, str) for value in settings.values()):
                 raise ValueError
-            return {**{key: value.strip() for key, value in settings.items()},
-                    "tool_calling": values.get("tool_calling", True) is not False}
+            result = {**{key: value.strip() for key, value in settings.items()},
+                      "tool_calling": values.get("tool_calling", True) is not False}
+            _settings_cache.update(key=signature, value=result)
+            return result
         except FileNotFoundError:
             continue
         except (OSError, ValueError, AttributeError):
-            return dict.fromkeys(keys, "")
-    return {key: os.getenv("RECORDER_AI_" + key.upper(), "") for key in keys}
+            result = dict.fromkeys(keys, "")
+            _settings_cache.update(key=signature, value=result)
+            return result
+    result = {key: os.getenv("RECORDER_AI_" + key.upper(), "") for key in keys}
+    _settings_cache.update(key=signature, value=result)
+    return result
 
 
 def model_name(kind, settings=None):
@@ -312,7 +342,7 @@ def enrich():
         conn.execute("BEGIN IMMEDIATE")
         source = conn.execute("""
             SELECT s.* FROM knowledge_sources s JOIN recordings r ON r.id=s.recording_id
-            WHERE r.status='completed' AND s.status!='empty' AND NOT EXISTS(
+            WHERE r.status IN ('recording','completed') AND s.status!='empty' AND NOT EXISTS(
                 SELECT 1 FROM processing_attempts a WHERE a.recording_id=s.recording_id
                 AND a.stage='knowledge' AND a.status='running') AND
                 ((? != '' AND s.status='queued') OR (? != '' AND s.embedding_error='' AND EXISTS(
@@ -397,21 +427,21 @@ def enrich():
     return True
 
 
-def run(stopping):
-    while not stopping.is_set():
+def dispatch(stopping):
+    """执行一次知识库摄取和富化，两者都要执行（由统一调度器串行调用）。"""
+    if stopping.is_set():
+        return
+    for task in (ingest, enrich):
+        if stopping.is_set():
+            break
         try:
-            if ingest() or enrich():
-                continue
+            task()
         except (sqlite3.Error, ValueError, KeyError, TypeError):
-            logging.exception("知识库后台任务处理失败")
-        stopping.wait(2)
+            logging.exception("知识库后台任务 %s 执行失败", task.__name__)
 
 
 def start():
-    stopping = threading.Event()
-    worker = threading.Thread(target=run, args=(stopping,), name="knowledge", daemon=True)
-    worker.start()
-    return stopping, worker
+    pass
 
 
 def search(base_id, query, task_id=None, date_from=None, date_to=None, previous_question="",

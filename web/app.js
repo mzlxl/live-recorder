@@ -186,7 +186,7 @@ function empty(iconName, title, sub) {
     "</p></div>"
   );
 }
-function identity(iconName, title, sub) {
+function identity(iconName, title, sub, html = false) {
   return (
     '<span class="identity"><span class="record-icon"><i data-icon="' +
     iconName +
@@ -195,9 +195,29 @@ function identity(iconName, title, sub) {
     '</i></span><span class="identity-copy"><strong>' +
     esc(title) +
     '</strong><span class="sub">' +
-    esc(sub) +
+    (html ? sub : esc(sub)) +
     "</span></span></span>"
   );
+}
+function liveElapsed(r) {
+  if (r.status !== "recording") return duration(r.duration);
+  const start = new Date(String(r.start_time || "").replace(" ", "T")).getTime();
+  if (!Number.isFinite(start)) return duration(r.duration);
+  let seconds = (Date.now() - start) / 1000 - Number(r.paused_seconds || 0);
+  const task = tasks.find((t) => t.id === r.task_id);
+  if (task && task.paused_at) seconds -= Date.now() / 1000 - Number(task.paused_at);
+  return duration(Math.max(0, seconds));
+}
+function recordMetaLines(r, transcript = r) {
+  const first = '<span class="meta-line"><span class="meta-label">开始</span>' +
+    esc(r.start_time || "—") +
+    '</span><span class="meta-line"><span class="meta-label">已录制</span>' +
+    '<strong class="live-time">' + esc(liveElapsed(r)) + "</strong></span>";
+  const second = '<span class="meta-line">' +
+    (isTranscriptOnly(r) ? "音频已删除" : esc(size(r.file_size))) +
+    ' · ' + esc((transcript.transcript_chars || 0).toLocaleString()) + ' 字 · 文稿 ' +
+    esc(size(transcript.transcript_size)) + "</span>";
+  return '<span class="meta-lines">' + first + second + "</span>";
 }
 function recordingLabel(r) {
   if (isTranscriptOnly(r)) return "仅保留文稿";
@@ -224,12 +244,8 @@ function recRow(r) {
     identity(
       "audio",
       r.task_name || "任务 #" + r.task_id,
-      [
-        r.start_time,
-        duration(r.duration),
-        isTranscriptOnly(r) ? "音频已删除" : size(r.file_size),
-        manuscriptMetrics(r),
-      ].join(" · "),
+      recordMetaLines(r),
+      true,
     ) +
     badge(recordingLabel(r), tone) +
     action("read", st === "completed" ? "查看文稿" : "录音详情", r.id) +
@@ -706,7 +722,7 @@ function openReader(r, inline = false, start = null) {
   renderFileActions(r);
   $("#transcript-status").textContent =
     r.status === "recording"
-      ? "录制结束后将自动转写"
+      ? "已保存的段落正在边录边转写"
       : r.status === "failed"
         ? "本次录制失败" + (r.error ? " · " + r.error : "")
         : "正在读取转写状态…";
@@ -773,15 +789,9 @@ function updateProcessing(latest) {
   if (changed && $("#processing-history").open) loadProcessingHistory(reading);
 }
 function renderRecordMeta(r, transcript = r) {
-  $("#record-meta").textContent = [
-    r.start_time,
-    r.end_time ? "结束 " + r.end_time : "",
-    duration(r.duration),
-    isTranscriptOnly(r) ? "音频已删除 · 文稿已保留" : size(r.file_size),
-    manuscriptMetrics(transcript),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  $("#record-meta").innerHTML = recordMetaLines(r, transcript) +
+    (r.end_time ? '<span class="meta-line"><span class="meta-label">结束</span>' +
+      esc(r.end_time) + "</span>" : "");
 }
 let pendingTranscript = null;
 async function loadTranscript() {
@@ -1178,12 +1188,35 @@ initKnowledge();
 loadTranscriptEngine();
 navigate();
 status();
+// 多标签页去重：只让一个标签页执行轮询，降低服务器压力
+let pollLeader = false;
+let pollChannel = null;
+let lastLeaderBeat = 0;
+if (typeof BroadcastChannel !== 'undefined') {
+  pollChannel = new BroadcastChannel('live-recorder-poll');
+  pollChannel.onmessage = (e) => {
+    if (e.data === 'beat') lastLeaderBeat = Date.now();
+    if (e.data === 'who' && pollLeader) pollChannel.postMessage('beat');
+  };
+  pollChannel.postMessage('who');
+  setTimeout(() => { if (!lastLeaderBeat) pollLeader = true; }, 900);
+  setInterval(() => {
+    if (pollLeader) pollChannel.postMessage('beat');
+    else if (Date.now() - lastLeaderBeat > 15000) {
+      lastLeaderBeat = 0;
+      pollChannel.postMessage('who');
+      setTimeout(() => { if (!lastLeaderBeat) pollLeader = true; }, 900);
+    }
+  }, 5000);
+} else {
+  pollLeader = true;
+}
 setInterval(() => {
-  if (!document.hidden) {
+  if (pollLeader && !document.hidden) {
     refresh();
     if (reading && !["completed", "failed", "unavailable"].includes(readerState)) loadTranscript();
   }
-}, 3500);
+}, 10000);
 setInterval(() => {
-  if (!document.hidden) status();
+  if (pollLeader && !document.hidden) status();
 }, 30000);

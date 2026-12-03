@@ -35,7 +35,7 @@ def validate_interval(value):
     return value
 
 import config
-from app import auth, cleanup, db, executor, fsutils, knowledge, processing, transcription
+from app import auth, cleanup, db, executor, fsutils, knowledge, processing, transcription, worker
 from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
@@ -54,20 +54,14 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(processing.nightly_retries, "cron", hour=2, minute=0, id="processing_retries",
                       replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300)
     scheduler.add_job(processing.expire_attempts, "interval", minutes=1, id="processing_watchdog",
-                      replace_existing=True, coalesce=True, max_instances=1)
+                      replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300)
     scheduler.start()
-    stopping, worker = transcription.start()
-    knowledge_stopping, knowledge_worker = knowledge.start()
-    save_stopping, save_worker = processing.start()
+    transcription.start()
+    worker.start()
     try:
         yield
     finally:
-        stopping.set()
-        knowledge_stopping.set()
-        save_stopping.set()
-        worker.join()
-        knowledge_worker.join()
-        save_worker.join()
+        worker.stop()
         scheduler.shutdown()
 
 
@@ -254,6 +248,7 @@ def api_tasks():
     for t in tasks:
         t["running"] = executor.is_running(t["id"])
         t["paused"] = executor.is_paused(t["id"])
+        t["paused_at"] = executor.paused_since(t["id"])
         t["capturing"] = executor.is_capturing(t["id"])
         t["stopping"] = bool(executor.stopping_recording(t["id"]))
         t["last_result"] = executor.last_result.get(t["id"], "")
@@ -367,8 +362,9 @@ def with_file_info(rec):
 
 
 @app.get("/api/recordings")
-def api_recordings(task_id: Optional[int] = None):
-    return processing.attach([with_file_info(r) for r in db.list_recordings(task_id)])
+def api_recordings(task_id: Optional[int] = None, limit: int = 200):
+    limit = min(max(1, limit), 2000)
+    return processing.attach([with_file_info(r) for r in db.list_recordings(task_id, limit=limit)])
 
 
 @app.get("/api/recordings/page")
@@ -561,19 +557,36 @@ def api_request_transcript(rec_id: int):
     return {"ok": True}
 
 
-@app.get("/api/dashboard")
-def api_dashboard():
-    stats = db.dashboard_stats()
-    audio_size = 0
+_audio_size_cache = {"signature": None, "size": 0}
+
+
+def _remaining_audio_size():
+    """音频目录大小缓存；目录条目或 mtime 变化时重新统计。"""
+    try:
+        st = os.stat(config.STORAGE_DIR)
+        signature = (st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return 0
+    if _audio_size_cache["signature"] == signature:
+        return _audio_size_cache["size"]
+    size = 0
     with os.scandir(config.STORAGE_DIR) as files:
         for entry in files:
             if not entry.name.lower().endswith((".m4a", ".wav")):
                 continue
             try:
                 if entry.is_file(follow_symlinks=False):
-                    audio_size += entry.stat(follow_symlinks=False).st_size
+                    size += entry.stat(follow_symlinks=False).st_size
             except FileNotFoundError:
                 continue  # 清理可能与总览刷新同时发生
+    _audio_size_cache.update(signature=signature, size=size)
+    return size
+
+
+@app.get("/api/dashboard")
+def api_dashboard():
+    stats = db.dashboard_stats()
+    audio_size = _remaining_audio_size()
     stats["remaining_audio_size"] = audio_size
     stats["remaining_storage_size"] = audio_size + stats["transcript_size"]
     running = [db.get_task(tid) for tid in executor.active_tasks()]

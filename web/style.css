@@ -1088,6 +1088,25 @@ fieldset.delete-mode {
   margin-top: 3px;
   line-height: 1.6;
 }
+.meta-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.meta-line {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+.meta-label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.live-time {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
 .actions,
 .toolbar {
   justify-content: flex-start;

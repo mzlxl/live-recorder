@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -211,6 +212,16 @@ class BrowserAudioCapture:
         self._chunks = 0
         self.last_chunk_at = time.monotonic()
         self._paused = False
+        self._rotate_threads = []
+
+    def wait_rotations(self, timeout=300):
+        """等待所有后台段转码结束，供任务停止后的合并步骤使用。"""
+        deadline = time.monotonic() + timeout
+        for thread in list(self._rotate_threads):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
 
     def _on_chunk(self, _source, data_b64):
         if not data_b64 or self._raw.closed:
@@ -249,6 +260,50 @@ class BrowserAudioCapture:
             self._paused = False
         except Exception:
             pass
+
+    def rotate(self, part_path, next_raw_path, on_done):
+        """封存当前段并立刻开始下一段，转码在后台线程进行，不中断直播采集。"""
+        if self._done:
+            raise RuntimeError("浏览器采集已结束，无法分段")
+        self.page.wait_for_function(_STOP_JS, timeout=10000)
+        old_raw = self.raw_path
+        old_started = self._started_at
+        self._raw.close()
+        self.raw_path = next_raw_path
+        self._raw = open(next_raw_path, "wb")
+        self._started_at = time.monotonic()
+        self._chunks = 0
+        self.last_chunk_at = time.monotonic()
+        self._paused = False
+        if self._binding:
+            self.page.evaluate(
+                "(name) => { window.__lrChunk = (data) => window[name](data); }",
+                self._binding,
+            )
+        info = self.page.evaluate(_START_JS)
+        if not info or not info.get("mime"):
+            raise RuntimeError("分段后重启浏览器采集失败")
+
+        def convert():
+            try:
+                if not os.path.getsize(old_raw):
+                    raise ValueError("浏览器未采集到音频数据")
+                duration = convert_audio(
+                    self.ffmpeg_bin, old_raw, part_path,
+                    min(14400, max(180, time.monotonic() - old_started)),
+                )
+                on_done(part_path, duration, os.path.getsize(part_path))
+            except Exception:
+                logging.exception("浏览器音频分段转码失败：%s", part_path)
+            finally:
+                try:
+                    os.remove(old_raw)
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=convert, name="capture-rotate", daemon=True)
+        self._rotate_threads.append(thread)
+        thread.start()
 
     def poll(self):
         return self._returncode

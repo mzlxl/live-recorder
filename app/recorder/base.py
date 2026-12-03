@@ -6,10 +6,12 @@ import platform
 import shutil
 import sys
 from abc import ABC, abstractmethod
+from functools import lru_cache
 
 
+@lru_cache(maxsize=1)
 def detect_ffmpeg():
-    """探测 ffmpeg 可执行文件路径，找不到返回 None。"""
+    """探测 ffmpeg 可执行文件路径，找不到返回 None（结果缓存）。"""
     env_path = os.environ.get("RECORDER_FFMPEG", "").strip()
     candidates = [env_path] if env_path else []
     # 虚拟环境内安装的 ffmpeg（即使 Scripts 未加入 PATH 也能找到）

@@ -94,11 +94,20 @@ def recognize(path, stopping, check=None):
 
 def process(job, model_file, stopping, backend="whisper_cpp"):
     rec_id = job["recording_id"]
+    part_index = job.get("part_index")
+    part_path = job.get("part_path")
     attempt = job["attempt"]
     start = last_progress = time.monotonic()
     next_check = start
     processed = job["processed"]
-    deadline = start + min(86400, max(1800, (job["duration"] or 0) * 4))
+    job_duration = float(job.get("part_duration") or job["duration"] or 0)
+    deadline = start + min(86400, max(1800, job_duration * 4))
+
+    def progress_value():
+        if part_index is not None:
+            row = db.get_part_transcript(rec_id, part_index)
+            return float(row["processed"]) if row else processed
+        return db.get_transcript(rec_id)["processed"]
 
     def check():
         nonlocal next_check, processed, last_progress
@@ -111,14 +120,52 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
         if now >= deadline:
             raise TimeoutError("转写超过本次处理时限")
         if model_file:
-            progress = db.get_transcript(rec_id)["processed"]
+            progress = progress_value()
             if progress != processed:
                 processed, last_progress = progress, now
             elif now - last_progress >= 1200:
                 raise TimeoutError("转写连续 20 分钟没有新进度")
 
+    def finish(status, paragraphs=None, error=""):
+        if part_index is None:
+            db.set_transcript_result(rec_id, status, paragraphs, error, attempt=attempt)
+        else:
+            db.set_part_transcript_result(rec_id, part_index, status, paragraphs, error, attempt=attempt)
+
     try:
-        if backend == "siliconflow":
+        if part_index is not None and backend == "siliconflow":
+            from app import siliconflow
+            settings = config.siliconflow_settings()
+            if not settings["api_key"]:
+                raise ValueError("未配置硅基流动 API Key：请设置 RECORDER_SILICONFLOW_API_KEY 或 .model-settings.json 的 api_key")
+            text = siliconflow.transcribe_file(part_path, settings)
+            result = siliconflow._timed_paragraphs(text, 0, job_duration)
+            payload = json.dumps(result, ensure_ascii=False)
+            db.checkpoint_part(rec_id, part_index, job_duration, payload, attempt=attempt)
+            finish("completed", payload)
+        elif part_index is not None and model_file:
+            module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"
+            command = [sys.executable, "-m", module, db.DB_PATH, str(rec_id), model_file,
+                       str(attempt), str(part_index), part_path]
+            with subprocess.Popen(command, cwd=config.BASE_DIR) as proc:
+                try:
+                    while proc.poll() is None:
+                        if stopping.wait(0.25):
+                            raise InterruptedError
+                        check()
+                except Exception:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                    raise
+                if proc.returncode:
+                    label = "SenseVoice" if backend == "sensevoice" else "量化"
+                    raise RuntimeError(f"{label}转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
+        elif backend == "siliconflow":
             from app import siliconflow
             siliconflow.recognize(rec_id, stopping, check)
         elif model_file:
@@ -144,13 +191,16 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
                     label = "SenseVoice" if backend == "sensevoice" else "量化"
                     raise RuntimeError(f"{label}转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
         else:
-            result = recognize(job["file_path"], stopping, check)
-            db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
+            result = recognize(part_path or job["file_path"], stopping, check)
+            payload = json.dumps(result, ensure_ascii=False)
+            if part_index is not None:
+                db.checkpoint_part(rec_id, part_index, job_duration, payload, attempt=attempt)
+            finish("completed", payload)
     except InterruptedError:
-        db.set_transcript_result(rec_id, "queued", attempt=attempt)
+        finish("queued")
     except Exception as exc:
         logging.exception("录音 %s 转写失败", rec_id)
-        db.set_transcript_result(rec_id, "failed", error=str(exc), attempt=attempt)
+        finish("failed", error=str(exc))
 
 
 def current_engine():
@@ -162,35 +212,28 @@ def current_engine():
     return engine if engine in ("siliconflow", "local") else "siliconflow"
 
 
-def run(stopping):
-    while not stopping.is_set():
-        job = None
-        engine = current_engine()
-        backend, model_file = config.transcript_backend()
-        if engine == "siliconflow":
-            job = db.claim_transcript()
-            if job:
-                process(job, None, stopping, "siliconflow")
-        elif backend != "desktop":
-            if executor.low_memory_slot.acquire(timeout=0.5):
-                try:
-                    if not executor.recording_requested.is_set():
-                        job = db.claim_transcript()
-                        if job:
-                            process(job, model_file, stopping, backend)
-                finally:
-                    executor.low_memory_slot.release()
-        else:
-            job = db.claim_transcript()
-            if job:
-                process(job, model_file, stopping)
-        if not job:
-            stopping.wait(1)
+def dispatch(stopping):
+    """执行一次转写检查与处理（由统一调度器调用，不自行循环）。"""
+    engine = current_engine()
+    backend, model_file = config.transcript_backend()
+    if engine == "siliconflow":
+        job = db.claim_transcript()
+        if job:
+            process(job, None, stopping, "siliconflow")
+    elif backend != "desktop":
+        if executor.low_memory_slot.acquire(timeout=0.5):
+            try:
+                if not executor.recording_requested.is_set():
+                    job = db.claim_transcript()
+                    if job:
+                        process(job, model_file, stopping, backend)
+            finally:
+                executor.low_memory_slot.release()
+    else:
+        job = db.claim_transcript()
+        if job:
+            process(job, model_file, stopping)
 
 
 def start():
     db.recover_transcripts()
-    stopping = threading.Event()
-    thread = threading.Thread(target=run, args=(stopping,), name="whisper", daemon=True)
-    thread.start()
-    return stopping, thread

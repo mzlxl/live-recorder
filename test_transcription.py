@@ -42,10 +42,9 @@ class TranscriptTests(unittest.TestCase):
         stopping = threading.Event()
         job = db.claim_transcript()
         with patch.dict("os.environ", {"RECORDER_WHISPER_CPP_MODEL": ""}), \
-             patch.object(db, "claim_transcript", side_effect=[job, None]), \
-             patch.object(stopping, "wait", side_effect=lambda _: stopping.set()), \
+             patch.object(db, "claim_transcript", return_value=job), \
              self.assertLogs(level="ERROR"):
-            transcription.run(stopping)
+            transcription.dispatch(stopping)
         self.assertEqual(db.get_transcript(self.rec)["status"], "failed")
         self.assertIn("缺失", db.get_transcript(self.rec)["error"])
         db.request_transcript(self.rec)

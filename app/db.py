@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import os
+from contextlib import contextmanager
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,11 +16,18 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(STORAGE_DIR, exist_ok=True)
 
 
+@contextmanager
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -54,6 +62,7 @@ def init_db():
                 file_size INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'recording',
                 error TEXT DEFAULT '',
+                paused_seconds INTEGER DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now','localtime')),
                 FOREIGN KEY(task_id) REFERENCES tasks(id)
             );
@@ -75,6 +84,7 @@ def init_db():
                 start_offset REAL NOT NULL DEFAULT 0,
                 duration REAL NOT NULL DEFAULT 0,
                 file_size INTEGER NOT NULL DEFAULT 0,
+                ready INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(recording_id, part_index)
             );
             CREATE INDEX IF NOT EXISTS recording_parts_recording
@@ -87,6 +97,15 @@ def init_db():
                 transcript_chars INTEGER NOT NULL DEFAULT 0,
                 transcript_size INTEGER NOT NULL DEFAULT 0,
                 error TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS part_transcripts (
+                recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+                part_index INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                paragraphs TEXT,
+                processed REAL NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(recording_id, part_index)
             );
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -150,6 +169,11 @@ def init_db():
 
         if "raw_path" not in recording_cols:
             c.execute("ALTER TABLE recordings ADD COLUMN raw_path TEXT")
+        if "paused_seconds" not in recording_cols:
+            c.execute("ALTER TABLE recordings ADD COLUMN paused_seconds INTEGER DEFAULT 0")
+        part_cols = {r[1] for r in c.execute("PRAGMA table_info(recording_parts)")}
+        if part_cols and "ready" not in part_cols:
+            c.execute("ALTER TABLE recording_parts ADD COLUMN ready INTEGER NOT NULL DEFAULT 0")
 
         # 转录引擎全局设置（默认硅基流动）
         c.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('transcription_engine','siliconflow')")
@@ -172,14 +196,25 @@ def now_str():
 
 
 # ---------- 任务 CRUD ----------
+_task_counts_cache = {"at": 0.0, "counts": {}}
+
+
 def list_tasks(with_counts=False):
-    with _conn() as c:
-        if with_counts:
-            rows = c.execute("""SELECT t.*, COALESCE(r.n,0) AS recording_count FROM tasks t
-                                LEFT JOIN (SELECT task_id, COUNT(*) AS n FROM recordings GROUP BY task_id) r
-                                ON r.task_id=t.id ORDER BY t.id DESC""").fetchall()
-        else:
+    if with_counts:
+        import time as _time
+        if _time.monotonic() - _task_counts_cache["at"] < 10:
+            counts = _task_counts_cache["counts"]
+            with _conn() as c:
+                return [{**dict(r), "recording_count": counts.get(r["id"], 0)}
+                        for r in c.execute("SELECT * FROM tasks ORDER BY id DESC")]
+        with _conn() as c:
             rows = c.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
+            counts = {r["task_id"]: r["n"] for r in c.execute(
+                "SELECT task_id, COUNT(*) AS n FROM recordings GROUP BY task_id")}
+        _task_counts_cache.update(at=_time.monotonic(), counts=counts)
+        return [{**dict(r), "recording_count": counts.get(r["id"], 0)} for r in rows]
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -259,9 +294,21 @@ def create_recording(task_id):
 
 def list_parts(rec_id):
     with _conn() as c:
-        rows = c.execute("""SELECT id, recording_id, part_index, file_path, start_offset, duration, file_size
+        rows = c.execute("""SELECT id, recording_id, part_index, file_path, start_offset, duration, file_size, ready
                             FROM recording_parts WHERE recording_id=? ORDER BY part_index""", (rec_id,)).fetchall()
     return [dict(r) for r in rows]
+
+
+def upsert_part(rec_id, part_index, file_path, start_offset, duration, file_size, ready=1):
+    """录制中落下一个可转写分片；ready=0 仅登记占位，后续再补文件。"""
+    with _conn() as c:
+        c.execute("""INSERT INTO recording_parts
+                       (recording_id,part_index,file_path,start_offset,duration,file_size,ready)
+                     VALUES(?,?,?,?,?,?,?)
+                     ON CONFLICT(recording_id,part_index) DO UPDATE SET
+                       file_path=excluded.file_path, start_offset=excluded.start_offset,
+                       duration=excluded.duration, file_size=excluded.file_size, ready=excluded.ready""",
+                  (rec_id, part_index, file_path, round(start_offset, 3), round(duration, 3), file_size, int(ready)))
 
 
 def replace_parts(rec_id, parts):
@@ -269,10 +316,140 @@ def replace_parts(rec_id, parts):
     with _conn() as c:
         c.execute("DELETE FROM recording_parts WHERE recording_id=?", (rec_id,))
         c.executemany(
-            """INSERT INTO recording_parts(recording_id,part_index,file_path,start_offset,duration,file_size)
-               VALUES(?,?,?,?,?,?)""",
+            """INSERT INTO recording_parts(recording_id,part_index,file_path,start_offset,duration,file_size,ready)
+               VALUES(?,?,?,?,?,?,1)""",
             ((rec_id, *part) for part in parts),
         )
+
+
+def queue_part_transcript(rec_id, part_index):
+    """为一个已就绪分片建立转写作业；重复调用幂等。"""
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        ready = c.execute("""SELECT 1 FROM recording_parts
+                             WHERE recording_id=? AND part_index=? AND ready=1 AND file_size>0""",
+                          (rec_id, part_index)).fetchone()
+        if not ready:
+            return False
+        changed = c.execute("""INSERT OR IGNORE INTO part_transcripts(recording_id,part_index,status)
+                               VALUES(?,?,'queued')""", (rec_id, part_index)).rowcount
+        if changed:
+            c.execute("""INSERT OR IGNORE INTO transcripts(recording_id,status)
+                         VALUES(?,'running')""", (rec_id,))
+        return bool(changed)
+
+
+def claim_part_transcript():
+    """领取一个分片转写任务，并同步占用该录音的转写阶段租约。"""
+    query = """SELECT p.recording_id,p.part_index,p.paragraphs,p.processed,
+                      r.file_path,r.duration,f.file_path AS part_path,
+                      f.start_offset,f.duration AS part_duration
+               FROM part_transcripts p
+               JOIN recording_parts f ON f.recording_id=p.recording_id AND f.part_index=p.part_index
+               JOIN recordings r ON r.id=p.recording_id
+               WHERE p.status='queued' AND f.ready=1 AND f.file_size>0
+               ORDER BY p.recording_id,p.part_index LIMIT 1"""
+    # 队列为空时只读返回，不抢写锁
+    with _conn() as c:
+        if c.execute(query).fetchone() is None:
+            return None
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(query).fetchone()
+        if not row:
+            return None
+        attempt = begin_attempt(c, row["recording_id"], "transcript")
+        if attempt is None:
+            return None
+        c.execute("UPDATE part_transcripts SET status='running' WHERE recording_id=? AND part_index=?",
+                  (row["recording_id"], row["part_index"]))
+        c.execute("UPDATE transcripts SET status='running' WHERE recording_id=?", (row["recording_id"],))
+        return {**dict(row), "attempt": attempt}
+
+
+def get_part_transcript(rec_id, part_index):
+    with _conn() as c:
+        row = c.execute("""SELECT status,paragraphs,processed,error FROM part_transcripts
+                           WHERE recording_id=? AND part_index=?""", (rec_id, part_index)).fetchone()
+    return dict(row) if row else None
+
+
+def checkpoint_part(rec_id, part_index, processed, paragraphs, attempt=None):
+    with _conn() as c:
+        return c.execute("""UPDATE part_transcripts SET processed=?, paragraphs=?
+                            WHERE recording_id=? AND part_index=? AND status='running'
+                            AND (? IS NULL OR EXISTS(SELECT 1 FROM processing_attempts
+                                                     WHERE id=? AND status='running'))""",
+                         (processed, paragraphs, rec_id, part_index, attempt, attempt)).rowcount == 1
+
+
+def set_part_transcript_result(rec_id, part_index, status, paragraphs=None, error="", attempt=None):
+    """合并单个分片的转写结果，并在全部就绪分片完成后结束该录音的转写阶段。"""
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if attempt is not None and not end_attempt(c, attempt, "interrupted" if status == "queued" else status, error):
+            return False
+        if status == "completed":
+            part = c.execute("""SELECT start_offset,duration FROM recording_parts
+                                WHERE recording_id=? AND part_index=?""", (rec_id, part_index)).fetchone()
+            if not part:
+                return False
+            offset = float(part["start_offset"] or 0)
+            incoming = json.loads(paragraphs or "[]")
+            for group in incoming:
+                for sentence in group:
+                    sentence["start"] = round(float(sentence.get("start") or 0) + offset, 3)
+                    sentence["end"] = round(float(sentence.get("end") or 0) + offset, 3)
+            state = c.execute("SELECT paragraphs FROM transcripts WHERE recording_id=?", (rec_id,)).fetchone()
+            merged = json.loads(state["paragraphs"] or "[]") if state else []
+            merged = [group for group in merged if group and float(group[0].get("start") or 0) < offset - 0.001]
+            merged.extend(incoming)
+            merged.sort(key=lambda group: float(group[0].get("start") or 0))
+            c.execute("""UPDATE part_transcripts SET status='completed',paragraphs=?,processed=?,error=''
+                         WHERE recording_id=? AND part_index=? AND status='running'""",
+                      (json.dumps(incoming, ensure_ascii=False), round(offset + float(part["duration"] or 0), 3),
+                       rec_id, part_index))
+            c.execute("""UPDATE transcripts SET paragraphs=?,processed=?,transcript_chars=?,transcript_size=?
+                         WHERE recording_id=?""",
+                      (json.dumps(merged, ensure_ascii=False), round(offset + float(part["duration"] or 0), 3),
+                       *transcript_metrics(json.dumps(merged, ensure_ascii=False)), rec_id))
+        else:
+            c.execute("""UPDATE part_transcripts SET status=?,error=?
+                         WHERE recording_id=? AND part_index=? AND status='running'""",
+                      (status, error, rec_id, part_index))
+        pending = c.execute("""SELECT 1 FROM part_transcripts
+                               WHERE recording_id=? AND status IN ('queued','running') LIMIT 1""",
+                            (rec_id,)).fetchone()
+        failed = c.execute("""SELECT 1 FROM part_transcripts
+                              WHERE recording_id=? AND status='failed' LIMIT 1""", (rec_id,)).fetchone()
+        record = c.execute("SELECT status FROM recordings WHERE id=?", (rec_id,)).fetchone()
+        if not pending and record and record["status"] == "completed":
+            c.execute("""UPDATE transcripts SET status=? WHERE recording_id=? AND status='running'""",
+                      ("failed" if failed else "completed", rec_id))
+        return True
+
+
+def finish_partial_transcript(rec_id):
+    """任务停止后收尾：分段转写全部完成时才把整场转写标记为完成。"""
+    with _conn() as c:
+        record = c.execute("SELECT status FROM recordings WHERE id=?", (rec_id,)).fetchone()
+        if not record or record["status"] != "completed":
+            return False
+        c.execute("""UPDATE transcripts SET status=CASE WHEN EXISTS(
+                       SELECT 1 FROM part_transcripts WHERE recording_id=? AND status='failed')
+                       THEN 'failed' ELSE 'completed' END
+                     WHERE recording_id=? AND status='running' AND NOT EXISTS(
+                       SELECT 1 FROM part_transcripts WHERE recording_id=? AND status IN ('queued','running'))""",
+                  (rec_id, rec_id, rec_id))
+        return True
+
+
+def add_paused_seconds(rec_id, seconds):
+    if seconds <= 0:
+        return
+    with _conn() as c:
+        c.execute("UPDATE recordings SET paused_seconds=COALESCE(paused_seconds,0)+? WHERE id=?",
+                  (int(seconds), rec_id))
 
 
 def get_setting(key, default=""):
@@ -332,12 +509,20 @@ def heartbeat(attempt):
 
 
 def claim_transcript():
+    part_job = claim_part_transcript()
+    if part_job:
+        return part_job
+    query = """SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
+               JOIN recordings ON id=recording_id
+               WHERE transcripts.status='queued' AND recordings.status='completed'
+               ORDER BY recording_id LIMIT 1"""
+    # 队列为空时只读返回，不抢写锁
+    with _conn() as c:
+        if c.execute(query).fetchone() is None:
+            return None
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        row = c.execute("""SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
-                           JOIN recordings ON id=recording_id
-                           WHERE transcripts.status='queued' AND recordings.status='completed'
-                           ORDER BY recording_id LIMIT 1""").fetchone()
+        row = c.execute(query).fetchone()
         if row:
             attempt = begin_attempt(c, row[0], "transcript")
             if attempt is None:
@@ -381,6 +566,7 @@ def set_transcript_result(rec_id, status, paragraphs=None, error="", attempt=Non
 
 def recover_transcripts():
     with _conn() as c:
+        c.execute("UPDATE part_transcripts SET status='queued' WHERE status='running'")
         c.execute("UPDATE transcripts SET status='queued' WHERE status='running'")
         c.execute("""UPDATE recordings SET status='failed', error='服务中断，录音未正常保存',
                      end_time=COALESCE(NULLIF(end_time,''),?) WHERE status IN ('recording','stopping','saving')""",
@@ -398,6 +584,8 @@ def request_transcript(rec_id):
                                                             transcript_chars=0, transcript_size=0
                      WHERE status='failed'""", (rec_id,)).rowcount
         if changed:
+            c.execute("""UPDATE part_transcripts SET status='queued',error='',paragraphs=NULL,processed=0
+                         WHERE recording_id=? AND status='failed'""", (rec_id,))
             queue_attempt(c, rec_id, "transcript", "manual")
         return bool(changed)
 
@@ -430,28 +618,26 @@ def delete_recordings_by_task(task_id):
 def dashboard_stats():
     """看板统计：任务概览 + 产物概览 + 今日数据 + 最近产物。"""
     today = datetime.now().strftime("%Y-%m-%d")
+    prefix = today + "%"
     with _conn() as c:
-        c.execute("BEGIN")
-        task_total = c.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        task_enabled = c.execute("SELECT COUNT(*) FROM tasks WHERE enabled=1").fetchone()[0]
-        rec_total = c.execute("SELECT COUNT(*) FROM recordings").fetchone()[0]
-        rec_completed = c.execute("SELECT COUNT(*) FROM recordings WHERE status IN ('completed','transcript_only')").fetchone()[0]
-        rec_failed = c.execute("SELECT COUNT(*) FROM recordings WHERE status='failed'").fetchone()[0]
-        total_duration = c.execute("SELECT COALESCE(SUM(duration),0) FROM recordings").fetchone()[0]
-        total_size = c.execute("SELECT COALESCE(SUM(file_size),0) FROM recordings").fetchone()[0]
+        rec = c.execute("""SELECT COUNT(*) AS total,
+                                  SUM(status IN ('completed','transcript_only')) AS completed,
+                                  SUM(status='failed') AS failed,
+                                  COALESCE(SUM(duration),0) AS duration,
+                                  COALESCE(SUM(file_size),0) AS size,
+                                  SUM(start_time LIKE ?) AS today_count,
+                                  COALESCE(SUM(CASE WHEN start_time LIKE ? THEN duration ELSE 0 END),0) AS today_duration,
+                                  COALESCE(SUM(CASE WHEN start_time LIKE ? THEN file_size ELSE 0 END),0) AS today_size
+                           FROM recordings""", (prefix, prefix, prefix)).fetchone()
+        tasks = c.execute("SELECT COUNT(*) AS total, COALESCE(SUM(enabled=1),0) AS enabled FROM tasks").fetchone()
         removed = c.execute("SELECT * FROM removed_recording_totals WHERE id=1").fetchone()
         transcript_chars, transcript_size = c.execute(
             "SELECT COALESCE(SUM(transcript_chars),0), COALESCE(SUM(transcript_size),0) FROM transcripts"
         ).fetchone()
-        today_count = c.execute(
-            "SELECT COUNT(*) FROM recordings WHERE start_time LIKE ?", (today + "%",)
-        ).fetchone()[0]
-        today_duration = c.execute(
-            "SELECT COALESCE(SUM(duration),0) FROM recordings WHERE start_time LIKE ?", (today + "%",)
-        ).fetchone()[0]
-        today_size = c.execute(
-            "SELECT COALESCE(SUM(file_size),0) FROM recordings WHERE start_time LIKE ?", (today + "%",)
-        ).fetchone()[0]
+    task_total, task_enabled = tasks["total"], tasks["enabled"]
+    rec_total, rec_completed, rec_failed = rec["total"], rec["completed"] or 0, rec["failed"] or 0
+    total_duration, total_size = rec["duration"], rec["size"]
+    today_count, today_duration, today_size = rec["today_count"] or 0, rec["today_duration"], rec["today_size"]
     recent = list_recordings(limit=10)
     return {
         "task_total": task_total,
