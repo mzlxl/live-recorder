@@ -217,20 +217,20 @@ def dispatch(stopping):
     engine = current_engine()
     backend, model_file = config.transcript_backend()
     if engine == "siliconflow":
-        job = db.claim_transcript()
+        job = db.claim_transcript(engine)
         if job:
             process(job, None, stopping, "siliconflow")
     elif backend != "desktop":
         if executor.low_memory_slot.acquire(timeout=0.5):
             try:
                 if not executor.recording_requested.is_set():
-                    job = db.claim_transcript()
+                    job = db.claim_transcript(engine)
                     if job:
                         process(job, model_file, stopping, backend)
             finally:
                 executor.low_memory_slot.release()
     else:
-        job = db.claim_transcript()
+        job = db.claim_transcript(engine)
         if job:
             process(job, model_file, stopping)
 

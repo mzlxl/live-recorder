@@ -47,7 +47,8 @@ class LoopbackCapture:
             "-movflags", "+faststart", self.out_path,
         ]
         self._proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            # stderr 接 DEVNULL：长时间回环采集下管道写满会阻塞 ffmpeg，导致录音停摆
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self.pid = self._proc.pid
         self._thread = threading.Thread(target=self._pump, daemon=True)

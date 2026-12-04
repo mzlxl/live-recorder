@@ -63,6 +63,8 @@ def init_db():
                 status TEXT DEFAULT 'recording',
                 error TEXT DEFAULT '',
                 paused_seconds INTEGER DEFAULT 0,
+                transcript_engine TEXT NOT NULL DEFAULT '',
+                transcript_seconds REAL NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT (datetime('now','localtime')),
                 FOREIGN KEY(task_id) REFERENCES tasks(id)
             );
@@ -171,6 +173,10 @@ def init_db():
             c.execute("ALTER TABLE recordings ADD COLUMN raw_path TEXT")
         if "paused_seconds" not in recording_cols:
             c.execute("ALTER TABLE recordings ADD COLUMN paused_seconds INTEGER DEFAULT 0")
+        if "transcript_engine" not in recording_cols:
+            c.execute("ALTER TABLE recordings ADD COLUMN transcript_engine TEXT NOT NULL DEFAULT ''")
+        if "transcript_seconds" not in recording_cols:
+            c.execute("ALTER TABLE recordings ADD COLUMN transcript_seconds REAL NOT NULL DEFAULT 0")
         part_cols = {r[1] for r in c.execute("PRAGMA table_info(recording_parts)")}
         if part_cols and "ready" not in part_cols:
             c.execute("ALTER TABLE recording_parts ADD COLUMN ready INTEGER NOT NULL DEFAULT 0")
@@ -339,7 +345,7 @@ def queue_part_transcript(rec_id, part_index):
         return bool(changed)
 
 
-def claim_part_transcript():
+def claim_part_transcript(engine=None):
     """领取一个分片转写任务，并同步占用该录音的转写阶段租约。"""
     query = """SELECT p.recording_id,p.part_index,p.paragraphs,p.processed,
                       r.file_path,r.duration,f.file_path AS part_path,
@@ -361,6 +367,8 @@ def claim_part_transcript():
         attempt = begin_attempt(c, row["recording_id"], "transcript")
         if attempt is None:
             return None
+        if engine:
+            c.execute("UPDATE recordings SET transcript_engine=? WHERE id=?", (engine, row["recording_id"]))
         c.execute("UPDATE part_transcripts SET status='running' WHERE recording_id=? AND part_index=?",
                   (row["recording_id"], row["part_index"]))
         c.execute("UPDATE transcripts SET status='running' WHERE recording_id=?", (row["recording_id"],))
@@ -381,6 +389,21 @@ def checkpoint_part(rec_id, part_index, processed, paragraphs, attempt=None):
                             AND (? IS NULL OR EXISTS(SELECT 1 FROM processing_attempts
                                                      WHERE id=? AND status='running'))""",
                          (processed, paragraphs, rec_id, part_index, attempt, attempt)).rowcount == 1
+
+
+def _attempt_seconds(c, attempt):
+    """按一次处理记录的执行起止时间计算耗时（秒）。"""
+    if not attempt:
+        return 0.0
+    row = c.execute("SELECT started_at, ended_at FROM processing_attempts WHERE id=?", (attempt,)).fetchone()
+    if not row or not row["started_at"] or not row["ended_at"]:
+        return 0.0
+    try:
+        start = datetime.strptime(row["started_at"], "%Y-%m-%d %H:%M:%S")
+        end = datetime.strptime(row["ended_at"], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return 0.0
+    return max(0.0, (end - start).total_seconds())
 
 
 def set_part_transcript_result(rec_id, part_index, status, paragraphs=None, error="", attempt=None):
@@ -426,6 +449,11 @@ def set_part_transcript_result(rec_id, part_index, status, paragraphs=None, erro
         if not pending and record and record["status"] == "completed":
             c.execute("""UPDATE transcripts SET status=? WHERE recording_id=? AND status='running'""",
                       ("failed" if failed else "completed", rec_id))
+        if status == "completed":
+            seconds = _attempt_seconds(c, attempt)
+            if seconds:
+                c.execute("""UPDATE recordings SET transcript_seconds=COALESCE(transcript_seconds,0)+?
+                             WHERE id=?""", (seconds, rec_id))
         return True
 
 
@@ -508,8 +536,8 @@ def heartbeat(attempt):
                                WHERE id=? AND status='running'""", (now_str(), attempt)).rowcount == 1
 
 
-def claim_transcript():
-    part_job = claim_part_transcript()
+def claim_transcript(engine=None):
+    part_job = claim_part_transcript(engine)
     if part_job:
         return part_job
     query = """SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
@@ -527,6 +555,8 @@ def claim_transcript():
             attempt = begin_attempt(c, row[0], "transcript")
             if attempt is None:
                 return None
+            if engine:
+                c.execute("UPDATE recordings SET transcript_engine=? WHERE id=?", (engine, row[0]))
             c.execute("UPDATE transcripts SET status='running' WHERE recording_id=?", (row[0],))
             return {**dict(row), "attempt": attempt}
 
@@ -562,6 +592,10 @@ def set_transcript_result(rec_id, status, paragraphs=None, error="", attempt=Non
         c.execute("""UPDATE transcripts SET status=?, paragraphs=COALESCE(?,paragraphs), error=?,
                             transcript_chars=COALESCE(?,transcript_chars), transcript_size=COALESCE(?,transcript_size)
                      WHERE recording_id=? AND status='running'""", (status, paragraphs, error, chars, size, rec_id))
+        if status == "completed":
+            seconds = _attempt_seconds(c, attempt)
+            if seconds:
+                c.execute("UPDATE recordings SET transcript_seconds=? WHERE id=?", (seconds, rec_id))
 
 
 def recover_transcripts():
@@ -586,6 +620,7 @@ def request_transcript(rec_id):
         if changed:
             c.execute("""UPDATE part_transcripts SET status='queued',error='',paragraphs=NULL,processed=0
                          WHERE recording_id=? AND status='failed'""", (rec_id,))
+            c.execute("UPDATE recordings SET transcript_seconds=0 WHERE id=?", (rec_id,))
             queue_attempt(c, rec_id, "transcript", "manual")
         return bool(changed)
 

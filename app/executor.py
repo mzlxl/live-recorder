@@ -46,12 +46,21 @@ class _LowMemoryGate:
         self._writer = False
         self._writer_waiting = 0
 
-    def acquire_shared(self):
+    def acquire_shared(self, timeout=None):
+        """等待录制共享槽；timeout 为 None 时保持原有无界等待语义。返回是否取得。"""
         with self._cond:
+            deadline = None if timeout is None else time.monotonic() + timeout
             # 轻量模式优先录制：只让正在执行的 worker 阻塞，不等待中的 worker
             while self._writer:
-                self._cond.wait()
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(remaining)
             self._readers += 1
+            return True
 
     def release_shared(self):
         with self._cond:
@@ -210,13 +219,18 @@ def active_tasks():
         return list(_running)
 
 
+# 转写占用资源时录制最多等待的秒数，避免线程永久挂起占用槽位
+_LOW_MEMORY_WAIT_TIMEOUT = 60
+
+
 @contextmanager
 def _low_memory_recording_slot():
     """轻量模式下整组录制共享资源，与转写/保存 worker 互斥。"""
     if config.transcript_backend()[0] == "desktop":
         yield
         return
-    low_memory_slot.acquire_shared()
+    if not low_memory_slot.acquire_shared(timeout=_LOW_MEMORY_WAIT_TIMEOUT):
+        raise TimeoutError(f"转写任务持续占用录制资源，等待 {_LOW_MEMORY_WAIT_TIMEOUT}s 后放弃")
     try:
         yield
     finally:
@@ -343,7 +357,9 @@ def _record_reserved(task):
     try:
         with _low_memory_recording_slot():
             last_result[task_id] = _do_record(task)
-            return last_result[task_id]
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").exception("任务 %s 录制异常", task_id)
+        last_result[task_id] = f"录制失败：{exc}"
     finally:
         with _slot_lock:
             _active_slots -= 1
@@ -352,6 +368,7 @@ def _record_reserved(task):
             _running.discard(task_id)
             _capture_policy.pop(task_id, None)
         _run_state.pop(task_id, None)
+    return last_result.get(task_id, "")
 
 
 def run_recording(task):
@@ -437,11 +454,12 @@ def _rotate_segment(task_id):
             proc.wait(timeout=12)
         except Exception:
             proc.kill()
-            proc.wait()
+            proc.wait(timeout=5)
         register(old_out, elapsed)
         new_proc = subprocess.Popen(
             st["recorder"].ffmpeg_cmd(next_out, ffmpeg_bin),
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            # stderr 不接管道：长时间录制写满管道缓冲区会让 ffmpeg 阻塞、停止产出音频
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         new_capture = None
 
@@ -590,7 +608,8 @@ def _do_record(task):
                     recorder.ffmpeg_cmd(out_path, ffmpeg_bin),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
+                    # 长录制中 ffmpeg 持续写 stderr；管道无人消费写满后会阻塞录制
+                    stderr=subprocess.DEVNULL,
                 )
             else:
                 # 无虚拟声卡或并发：Windows 单路可用 WASAPI 回环，其余走浏览器内采集
@@ -735,8 +754,11 @@ def _do_record(task):
                     ffmpeg_proc.kill()
                 except Exception:
                     pass
-                _, err = ffmpeg_proc.communicate()
-                stderr_text = (err or b"").decode("utf-8", "replace").strip()
+                try:
+                    _, err = ffmpeg_proc.communicate(timeout=5)
+                    stderr_text = (err or b"").decode("utf-8", "replace").strip()
+                except Exception:
+                    stderr_text = ""
             _suspended_pids.discard(ffmpeg_proc.pid)
             saving()
 

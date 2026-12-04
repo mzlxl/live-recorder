@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """FastAPI 入口：REST API + 前端静态页 + 产物静态服务。"""
+import asyncio
 import json
 import os
 import re
@@ -19,6 +20,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt, field_validator
 
 ALLOWED_INTERVALS = (5, 10, 15, 20, 30, 45, 60, 90, 120)
+
+# 慢速模型请求并发上限：避免占满 anyio 线程池导致所有 API（含健康检查）排队卡死
+MAX_CONCURRENT_AI_REQUESTS = 4
+_ai_semaphore = asyncio.Semaphore(MAX_CONCURRENT_AI_REQUESTS)
 
 
 def validate_hhmm(value):
@@ -97,7 +102,7 @@ async def require_login(request: Request, call_next):
 
 
 @app.get("/healthz", include_in_schema=False)
-def health():
+async def health():
     return {"ok": True}
 
 
@@ -505,30 +510,47 @@ def api_retry_knowledge_source(base_id: int, rec_id: int):
 
 
 @app.post("/api/knowledge-bases/{base_id}/search")
-def api_knowledge_search(base_id: int, body: KnowledgeQuery):
-    require_knowledge_base(base_id)
-    return {"matches": knowledge.search(base_id, body.question, **body.filters())}
+async def api_knowledge_search(base_id: int, body: KnowledgeQuery):
+    def work():
+        require_knowledge_base(base_id)
+        return {"matches": knowledge.search(base_id, body.question, **body.filters())}
+
+    async with _ai_semaphore:
+        return await run_in_threadpool(work)
 
 
 @app.post("/api/knowledge-bases/{base_id}/ask")
-def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
-    require_knowledge_base(base_id)
-    previous = body.history[-1].question if body.history else body.previous_question
-    return knowledge.ask(base_id, body.question, previous.strip(),
-                         [turn.model_dump() for turn in body.history], **body.filters())
+async def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
+    def work():
+        require_knowledge_base(base_id)
+        previous = body.history[-1].question if body.history else body.previous_question
+        return knowledge.ask(base_id, body.question, previous.strip(),
+                             [turn.model_dump() for turn in body.history], **body.filters())
+
+    async with _ai_semaphore:
+        return await run_in_threadpool(work)
 
 
 @app.post("/api/knowledge-bases/{base_id}/ask/stream")
-def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
-    require_knowledge_base(base_id)
-    previous = body.history[-1].question if body.history else body.previous_question
-    events = knowledge.stream_answer(base_id, body.question, previous.strip(),
-                                     [turn.model_dump() for turn in body.history], **body.filters())
-    return StreamingResponse(
-        (json.dumps(event, ensure_ascii=False) + "\n" for event in events),
-        media_type="application/x-ndjson",
-        headers={"X-Accel-Buffering": "no"},
-    )
+async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
+    def prepare():
+        require_knowledge_base(base_id)
+        previous = body.history[-1].question if body.history else body.previous_question
+        return knowledge.stream_answer(base_id, body.question, previous.strip(),
+                                       [turn.model_dump() for turn in body.history], **body.filters())
+
+    events = await run_in_threadpool(prepare)
+
+    async def generate():
+        async with _ai_semaphore:
+            while True:
+                event = await run_in_threadpool(next, events, None)
+                if event is None:
+                    break
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson",
+                             headers={"X-Accel-Buffering": "no"})
 
 
 @app.get("/api/recordings/{rec_id}/transcript")

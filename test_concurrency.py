@@ -102,6 +102,16 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertTrue(gate.acquire(blocking=False))
         gate.release()
 
+    def test_low_memory_gate_shared_timeout(self):
+        gate = self.gate
+        self.assertTrue(gate.acquire(blocking=False))
+        started = time.monotonic()
+        self.assertFalse(gate.acquire_shared(timeout=0.05))
+        self.assertLess(time.monotonic() - started, 1.0)
+        gate.release()
+        self.assertTrue(gate.acquire_shared(timeout=1))
+        gate.release_shared()
+
 
 if __name__ == "__main__":
     unittest.main()

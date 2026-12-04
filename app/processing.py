@@ -172,6 +172,8 @@ def retry(rec_id, stage, base_id=None, trigger="manual", now=None):
             # 自动补偿复用已落盘的有效断点，人工重试重新识别。
             reset = ",paragraphs=NULL,processed=0,transcript_chars=0,transcript_size=0" if trigger == "manual" else ""
             conn.execute("UPDATE transcripts SET status='queued',error=''" + reset + " WHERE recording_id=?", (rec_id,))
+            if trigger == "manual":
+                conn.execute("UPDATE recordings SET transcript_seconds=0 WHERE id=?", (rec_id,))
         elif stage == "knowledge":
             if row["has_segments"]:
                 conn.execute("""UPDATE knowledge_sources SET status=CASE WHEN status='failed' THEN 'queued' ELSE status END,

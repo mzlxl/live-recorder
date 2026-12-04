@@ -223,6 +223,17 @@ function recordMetaLines(r, transcript = r, includeEnd = false) {
     parts.push('<span class="meta-line"><span class="meta-label">结束</span>' +
       esc(r.end_time) + "</span>");
   }
+  if (includeEnd) {
+    const engineLabels = { siliconflow: "硅基流动", local: "本地模型" };
+    if (r.transcript_engine) {
+      parts.push('<span class="meta-line"><span class="meta-label">沉淀方式</span>' +
+        esc(engineLabels[r.transcript_engine] || r.transcript_engine) + "</span>");
+    }
+    if (Number(r.transcript_seconds) > 0) {
+      parts.push('<span class="meta-line"><span class="meta-label">沉淀耗时</span>' +
+        esc(duration(r.transcript_seconds)) + "</span>");
+    }
+  }
   return '<span class="meta-lines">' + parts.join("") + "</span>";
 }
 function recordingLabel(r) {
@@ -792,6 +803,7 @@ function updateProcessing(latest) {
   const changed = JSON.stringify(latest.processing) !== JSON.stringify(reading.processing);
   reading.processing = latest.processing;
   renderProcessing(reading);
+  renderRecordMeta(latest);
   if (changed && $("#processing-history").open) loadProcessingHistory(reading);
 }
 function renderRecordMeta(r, transcript = r) {
