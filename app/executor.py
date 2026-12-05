@@ -13,6 +13,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -428,6 +429,10 @@ def _rotate_segment(task_id):
         next_raw = str(raw_dir / (Path(next_out).stem + ".webm"))
         proc.rotate(part_path, next_raw, lambda path, duration, size: register(path, duration))
         st["raw_path"] = next_raw
+        # 旧 raw 会由后台转码线程删除，必须把当前分片路径回写数据库，
+        # 否则保存失败后的重试会指向已不存在的文件。
+        with db._conn() as conn:
+            conn.execute("UPDATE recordings SET raw_path=? WHERE id=?", (next_raw, rec_id))
         new_proc, new_capture = proc, proc
     elif getattr(proc, "is_loopback", False):
         old_out = st["out_path"]
@@ -508,10 +513,15 @@ def _build_parts(rec_id, file_path, duration):
 
 
 def _merge_parts(rec_id, parts, target, ffmpeg_bin):
-    """把已分段的文件合并为完整录音，供播放器与历史回听继续使用。"""
+    """把已分段的文件合并为完整录音，供播放器与历史回听继续使用。
+
+    先写临时文件再原子替换：系统音模式下第 0 段就是 target 本身，直接让
+    ffmpeg 输出到 target 会在打开输出时截断输入，合并出空文件。
+    """
     if not parts or not ffmpeg_bin:
         return False
     listing = target + ".concat.txt"
+    temporary = f"{target}.{uuid.uuid4().hex}.merged.m4a"
     try:
         with open(listing, "w", encoding="utf-8") as fh:
             for part in parts:
@@ -519,22 +529,24 @@ def _merge_parts(rec_id, parts, target, ffmpeg_bin):
                 fh.write("file '" + path + "'\n")
         result = subprocess.run(
             [ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0",
-             "-i", listing, "-c", "copy", "-movflags", "+faststart", target],
+             "-i", listing, "-c", "copy", "-movflags", "+faststart", temporary],
             capture_output=True, timeout=300,
         )
-        ok = result.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0
-        if not ok:
+        if result.returncode != 0 or not os.path.isfile(temporary) or os.path.getsize(temporary) <= 0:
             logging.getLogger("uvicorn.error").warning(
                 "录音 %s 合并分段失败：%s", rec_id, (result.stderr or b"").decode("utf-8", "replace")[-200:])
-        return ok
+            return False
+        os.replace(temporary, target)
+        return True
     except Exception:
         logging.exception("录音 %s 合并分段异常", rec_id)
         return False
     finally:
-        try:
-            os.remove(listing)
-        except OSError:
-            pass
+        for path in (listing, temporary):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def _ffmpeg_error_hint(stderr_text, recorder):
@@ -563,6 +575,7 @@ def _do_record(task):
     system_audio = False
     attempt = None
     raw_path = None
+    browser = None
 
     try:
         if not ffmpeg_bin:
@@ -764,33 +777,65 @@ def _do_record(task):
 
             duration = int(time.time() - start_ts)
             size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
-            if capture_failed:
-                detail = "音频采集中断：" + stop_reason
-                db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail, attempt=attempt)
-                browser.close()
-                return "录制失败：" + detail
-            if size == 0 or ffmpeg_proc.poll() not in (0, None):
-                detail = stderr_text if (capture and stderr_text) else _ffmpeg_error_hint(stderr_text, recorder)
-                db.finish_recording(rec_id, out_path, duration, size, status="failed", error=detail, attempt=attempt)
-                browser.close()
-                return "录制失败：" + detail
-            # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
-            final_duration = (capture.saved_duration if isinstance(capture, BrowserAudioCapture)
-                              else audio_duration(ffmpeg_bin, out_path))
             live_state = _run_state.get(task_id, {})
             segmented = int(live_state.get("segment_index", 0)) > 0
             total_offset = float(live_state.get("segment_offset", 0))
-            duration = int(total_offset + float(final_duration or 0)) if segmented else int(final_duration or 0)
+            base_out_path = live_state["base_out_path"]
+
+            # 最后一段可能只写出容器头（下播瞬间没有音频帧），先判定它是否可用
+            tail_error = ""
+            if capture_failed:
+                tail_error = "音频采集中断：" + stop_reason
+            elif size == 0 or ffmpeg_proc.poll() not in (0, None):
+                tail_error = stderr_text if (capture and stderr_text) else _ffmpeg_error_hint(stderr_text, recorder)
+            final_duration = 0
+            if not tail_error:
+                try:
+                    # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
+                    final_duration = (capture.saved_duration if isinstance(capture, BrowserAudioCapture)
+                                      else audio_duration(ffmpeg_bin, out_path))
+                except Exception as exc:
+                    tail_error = str(exc)
+
+            # 先前封存的段已是独立可播放的有效音频；不能因为最后几十秒的空文件
+            # 把整条录音判失败，否则几小时的录音会被全部丢弃。
+            saved_parts = []
+            if tail_error and segmented:
+                # 只有容器头的空 m4a 约几百字节，不能当作有效音频参与合并
+                saved_parts = [p for p in db.list_parts(rec_id)
+                               if p.get("ready") and (p.get("file_size") or 0) > 1024
+                               and os.path.isfile(p["file_path"])]
+            if tail_error and not saved_parts:
+                db.finish_recording(rec_id, out_path, duration, size, status="failed",
+                                    error=tail_error, attempt=attempt)
+                browser.close()
+                return "录制失败：" + tail_error
+            if tail_error:
+                logging.getLogger("uvicorn.error").warning(
+                    "录音 %s 最后一段无效（%s），改用已保存的 %d 段作为最终产物",
+                    rec_id, tail_error, len(saved_parts))
+                duration = int(sum(float(p.get("duration") or 0) for p in saved_parts))
+            else:
+                duration = int(total_offset + float(final_duration or 0)) if segmented else int(final_duration or 0)
+
             final_path, final_size = out_path, size
             if segmented:
-                db.upsert_part(rec_id, live_state["segment_index"], out_path, total_offset,
-                               final_duration, size, ready=1)
-                merged = live_state["base_out_path"]
-                if _merge_parts(rec_id, db.list_parts(rec_id), merged, ffmpeg_bin):
-                    final_path, final_size = merged, os.path.getsize(merged)
+                if not tail_error:
+                    db.upsert_part(rec_id, live_state["segment_index"], out_path, total_offset,
+                                   final_duration, size, ready=1)
+                parts = saved_parts if tail_error else [
+                    p for p in db.list_parts(rec_id)
+                    if p.get("ready") and (p.get("file_size") or 0) > 1024 and os.path.isfile(p["file_path"])
+                ]
+                if _merge_parts(rec_id, parts, base_out_path, ffmpeg_bin):
+                    final_path, final_size = base_out_path, os.path.getsize(base_out_path)
+                elif parts:
+                    # 合并失败也要保住有效分片，绝不回退到空尾段
+                    final_path, final_size = parts[0]["file_path"], os.path.getsize(parts[0]["file_path"])
             if db.finish_recording(rec_id, final_path, duration, final_size, status="completed", attempt=attempt):
                 if segmented:
-                    db.queue_part_transcript(rec_id, live_state["segment_index"])
+                    if not tail_error:
+                        db.queue_part_transcript(rec_id, live_state["segment_index"])
                     db.finish_partial_transcript(rec_id)
                 else:
                     _build_parts(rec_id, out_path, duration)
@@ -807,6 +852,13 @@ def _do_record(task):
                 logging.exception("录音 %s 保存成功后的浏览器关闭失败", rec_id)
             return f"录制完成 {duration}s / {final_size} 字节"
     except Exception as e:
+        # 异常路径必须关闭浏览器，否则 Chrome 进程泄漏（EPIPE/TargetClosedError 尤其常见）
+        if browser is not None:
+            try:
+                if browser.is_connected():
+                    browser.close()
+            except Exception:
+                logging.getLogger("uvicorn.error").warning("录制异常后关闭浏览器失败，任务 %s", task_id, exc_info=True)
         st = _run_state.pop(task_id, None)
         if st and st.get("proc"):
             proc = st["proc"]

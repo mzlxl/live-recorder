@@ -19,6 +19,10 @@ RECORDER_DEPLOY_PASSWORD / 交互输入）；用户名默认从服务器 .auth.j
 
 拉取后执行 docker compose up -d --build --wait，可用 --deploy-command 换成
 服务器上的其他重新部署命令。脚本不保存任何 IP 或密钥，只用 ssh tc 别名。
+
+服务器 git pull 使用 HTTP/1.1 并对低速连接设上限，遇到 GnuTLS 中断等瞬时
+网络错误会自动重试（--git-retries / --git-retry-delay）。所有远程命令都有
+硬超时（--cmd-timeout / --git-timeout），避免半开连接或 compose --wait 无限挂起。
 """
 
 from __future__ import annotations
@@ -44,6 +48,11 @@ DEFAULT_HEALTH_URL = "http://127.0.0.1:8888/healthz"
 DEFAULT_LOGS_CMD = "docker compose logs --tail 50 recorder"
 DEFAULT_STOP_TIMEOUT = 900
 DEFAULT_STOP_POLL = 5
+# 单条命令/网络操作的硬超时，防止半开连接或 compose --wait 无限挂起
+DEFAULT_CMD_TIMEOUT = 1800
+DEFAULT_GIT_TIMEOUT = 300
+DEFAULT_GIT_RETRIES = 3
+DEFAULT_GIT_RETRY_DELAY = 3
 
 _dry_run = False
 
@@ -166,7 +175,7 @@ def display(cmd: list[str]) -> str:
 
 
 def run(cmd: list[str], *, capture: bool = False, check: bool = True, mutating: bool = False,
-        label: str | None = None) -> str:
+        label: str | None = None, timeout: int | None = DEFAULT_CMD_TIMEOUT) -> str:
     print(f"$ {label or display(cmd)}", flush=True)
     if _dry_run and mutating:
         print("  [dry-run] 跳过", flush=True)
@@ -180,9 +189,18 @@ def run(cmd: list[str], *, capture: bool = False, check: bool = True, mutating: 
             errors="replace",
             capture_output=capture,
             check=check,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise DeployError(f"找不到命令：{cmd[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stderr or exc.stdout or b"")
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        detail = out.strip()
+        if detail:
+            print(detail, file=sys.stderr)
+        raise DeployError(f"命令超时（{timeout} 秒）：{display(cmd)}") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "").strip() if capture else ""
         if detail:
@@ -197,6 +215,24 @@ def ssh_cmd(host: str, script: str) -> list[str]:
 
 def sh_cmd(script: str) -> list[str]:
     return ["sh", "-c", script]
+
+
+def git_pull_script(retries: int, delay: int) -> str:
+    """构造 POSIX sh 的 git pull：HTTP/1.1 降级 + 低速断开 + 瞬时错误重试。
+
+    GitHub 的 GnuTLS recv error (-110) 多由 HTTP/2 连接被中途切断引起；
+    强制 HTTP/1.1 并对低速连接设上限，可让卡住的传输尽快失败后重试。
+    """
+    pull = ("git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1024 "
+            "-c http.lowSpeedTime=30 pull --ff-only")
+    attempts = max(1, retries)
+    if attempts == 1:
+        return pull
+    # until 的条件命令不受 set -e 影响，失败时会进入循环体而不是直接退出
+    return (f"n=0; until {pull}; do n=$((n+1)); "
+            f"if [ \"$n\" -ge {attempts} ]; then "
+            f"echo '[git pull] 连续 {attempts} 次失败，已停止重试' >&2; exit 1; fi; "
+            f"echo \"[git pull] 连接中断，{delay}s 后重试（$n/{attempts}）\" >&2; sleep {delay}; done")
 
 
 def quote_remote_path(path: str) -> str:
@@ -229,6 +265,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--guard-python", default=os.environ.get("RECORDER_DEPLOY_PYTHON", "python3"), help="服务器上执行守卫的 Python 命令（默认 python3）")
     parser.add_argument("--stop-timeout", type=int, default=DEFAULT_STOP_TIMEOUT, help="等待录制保存的最长秒数（默认 900）")
     parser.add_argument("--stop-poll", type=int, default=DEFAULT_STOP_POLL, help="守卫轮询间隔秒数（默认 5）")
+    parser.add_argument("--cmd-timeout", type=int, default=int(os.environ.get("RECORDER_CMD_TIMEOUT", DEFAULT_CMD_TIMEOUT)),
+                        help="单条远程命令的硬超时秒数，防止网络半开或 compose --wait 无限挂起（默认 1800）")
+    parser.add_argument("--git-timeout", type=int, default=int(os.environ.get("RECORDER_GIT_TIMEOUT", DEFAULT_GIT_TIMEOUT)),
+                        help="本地 git 网络操作的超时秒数（默认 300）")
+    parser.add_argument("--git-retries", type=int, default=int(os.environ.get("RECORDER_GIT_RETRIES", DEFAULT_GIT_RETRIES)),
+                        help="服务器 git pull 遇到瞬时网络错误时的重试次数（默认 3，0 表示不重试）")
+    parser.add_argument("--git-retry-delay", type=int, default=int(os.environ.get("RECORDER_GIT_RETRY_DELAY", DEFAULT_GIT_RETRY_DELAY)),
+                        help="git pull 重试间隔秒数（默认 3）")
     return parser.parse_args(argv)
 
 
@@ -248,14 +292,16 @@ def detect_mode(args: argparse.Namespace) -> str:
     # 2. 通过 ssh 别名对比主机名：能连上且主机名不同，说明是本地开发机。
     #    连不上时继续用下面的本地线索判断，不依赖任何 IP 或密钥。
     if shutil.which("ssh"):
-        remote_host = run(ssh_cmd(args.host, "hostname"), capture=True, check=False)
+        # ssh 自带 ConnectTimeout=10；这里再设总超时，避免命令在远端挂起时拖死模式探测
+        remote_host = run(ssh_cmd(args.host, "hostname"), capture=True, check=False, timeout=30)
         if remote_host:
             return "server" if remote_host == socket.gethostname() else "local"
 
     # 3. ssh 不通时，看当前目录是否正跑着 recorder 容器。
     if shutil.which("docker"):
-        services = run(["docker", "compose", "ps", "--status", "running", "--format", "{{.Service}}"], cwd=ROOT, capture=True, check=False)
-        if "recorder" in services.splitlines():
+        services = run(["docker", "compose", "ps", "--status", "running", "--format", "{{.Service}}"],
+                       capture=True, check=False, timeout=30)
+        if services and "recorder" in services.splitlines():
             return "server"
 
     return "local"
@@ -297,7 +343,9 @@ def guard_recordings(remote, args: argparse.Namespace, mode: str) -> None:
 
     print("\n[停录守卫] 检查并停止正在运行的录制任务，等待文件保存完成后再部署……", flush=True)
     try:
-        remote(script, label=f"{args.guard_python} <停录守卫>（在服务器执行）")
+        # 守卫内部有 stop_timeout deadline；外层超时留 120s 余量给 API 轮询开销
+        remote(script, label=f"{args.guard_python} <停录守卫>（在服务器执行）",
+               timeout=max(args.stop_timeout + 120, args.cmd_timeout))
     except DeployError:
         raise DeployError("停止录制或等待文件保存失败，已中止部署；请检查录制状态后重试，或加 --force 强制部署") from None
 
@@ -370,17 +418,19 @@ def main(argv: list[str] | None = None) -> None:
 
         print("\n[3/5] 变基拉取并推送", flush=True)
         try:
-            run(["git", "pull", "--rebase", "origin", branch], mutating=True)
+            run(["git", "pull", "--rebase", "origin", branch], mutating=True, timeout=args.git_timeout)
         except DeployError:
             print("变基冲突：解决后执行 git rebase --continue，或执行 git rebase --abort 放弃；处理完再重跑本脚本。", file=sys.stderr)
             raise
-        run(["git", "push", "origin", branch], mutating=True)
+        run(["git", "push", "origin", branch], mutating=True, timeout=args.git_timeout)
 
     guard_recordings(remote, args, mode)
 
     print("\n[2/3] 拉取并重新部署" if mode == "server" else "\n[4/5] 服务器拉取并重新部署", flush=True)
-    deploy_script = f"set -e; cd {qdir}; git pull --ff-only; {args.deploy_command}"
-    remote(deploy_script, mutating=True)
+    pull = git_pull_script(args.git_retries, max(0, args.git_retry_delay))
+    deploy_script = f"set -e; cd {qdir}; {pull}; {args.deploy_command}"
+    # 远程命令整体设硬超时：覆盖 git pull 重试 + 镜像构建 + compose --wait。
+    remote(deploy_script, mutating=True, timeout=args.cmd_timeout)
 
     print("\n[3/3] 验证与日志" if mode == "server" else "\n[5/5] 验证与日志", flush=True)
     if _dry_run:

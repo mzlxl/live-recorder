@@ -203,6 +203,8 @@ python deploy.py -f                  # 强制部署：跳过部署前停录与�
 
 本地模式需要已配置 `ssh tc` 别名；脚本只使用这个别名，不保存 IP 或密钥。它使用 `git add -A` 提交所有未忽略的改动；无改动时跳过提交，变基冲突会停下并提示如何处理。可用 `--host`、`--remote-dir`、`--remote-branch`、`--deploy-command`、`--health-url`、`--skip-health`、`--logs-command`、`--skip-logs` 调整行为，也支持对应的 `RECORDER_DEPLOY_*` 环境变量。默认部署命令带 `--build`，但 Docker 只重建变化的层，并非每次全量重建；服务器若不用 Compose，用 `--deploy-command` 换成实际的重新部署命令即可。
 
+服务器拉取使用 HTTP/1.1 并对低速连接设上限，遇到 `GnuTLS recv error (-110)` 等瞬时网络中断会自动重试（默认 3 次、间隔 3 秒，可用 `--git-retries` / `--git-retry-delay` 或 `RECORDER_GIT_RETRIES` / `RECORDER_GIT_RETRY_DELAY` 调整）。所有远程命令都有硬超时：整体部署默认 1800 秒（`--cmd-timeout` / `RECORDER_CMD_TIMEOUT`）、本地 git 操作默认 300 秒（`--git-timeout` / `RECORDER_GIT_TIMEOUT`），防止半开连接或 `compose --wait` 无限挂起；超时会中止部署并明确报错，不会静默卡死。若服务器长期无法访问 GitHub，可在服务器上把 remote 改为 SSH（`git remote set-url origin git@github.com:mzlxl/live-recorder.git`，需先配置部署密钥），从根本上避开 HTTPS/TLS 问题。
+
 ### 小内存 Linux 的 Docker Compose 部署
 
 服务器需要 Git、Docker 和 Docker Compose v2 或更新版本。Compose 默认限制为 2 核、1792 MiB 内存（内存加交换上限 2304 MiB），给同机服务留出资源；`.env` 中的 `RECORDER_CPUS` 不能超过服务器实际核数，否则 Docker 会拒绝启动。内存紧张时可下调 `RECORDER_MEMORY`，或把 `RECORDER_MAX_CONCURRENT` 设为 2 减少并发浏览器实例。镜像内置 Chromium、ffmpeg、sherpa-onnx 和 whisper.cpp，使用浏览器采集。转录默认优先 SenseVoice int8，模型文件不齐时自动回退 whisper.cpp。

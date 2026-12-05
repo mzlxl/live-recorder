@@ -160,6 +160,10 @@ if platform.system() == "Linux":
         "--no-sandbox",             # 容器/非特权环境
         "--disable-dev-shm-usage",  # /dev/shm 过小时用 /tmp 避免崩溃
         "--disable-extensions",
+        "--disable-software-rasterizer",       # 禁用软件光栅化，降低 CPU
+        "--disable-features=VizDisplayCompositor",  # 减少视频合成开销
+        "--blink-settings=imagesEnabled=false",    # 不加载图片，省内存
+        "--js-flags=--max-old-space-size=128",     # 限制 JS 堆内存，防止页面膨胀
     ]
 
 # 浏览器 UA
