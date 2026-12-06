@@ -115,13 +115,14 @@ def sources(base_id):
 def ingest():
     """增量摄取已转写内容：录制中每完成一段即可切句入库，无需等整场结束。"""
     with db._conn() as conn:
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT r.id,r.knowledge_base_id,x.paragraphs,x.processed,
                    s.ingested_processed,s.status AS source_status
             FROM recordings r
             JOIN transcripts x ON x.recording_id=r.id
             LEFT JOIN knowledge_sources s ON s.recording_id=r.id
             WHERE r.knowledge_base_id IS NOT NULL AND r.status IN ('recording','completed')
+                AND {db.TRANSCRIPT_ELIGIBLE}
                 AND x.status IN ('running','completed') AND x.paragraphs IS NOT NULL
                 AND (s.recording_id IS NULL
                      OR COALESCE(s.ingested_processed,0) < COALESCE(x.processed,0)
@@ -340,9 +341,10 @@ def enrich():
     vector_version = embedding_version(embedding_model, settings)
     with db._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        source = conn.execute("""
+        source = conn.execute(f"""
             SELECT s.* FROM knowledge_sources s JOIN recordings r ON r.id=s.recording_id
-            WHERE r.status IN ('recording','completed') AND s.status!='empty' AND NOT EXISTS(
+            WHERE r.status IN ('recording','completed') AND {db.TRANSCRIPT_ELIGIBLE}
+                AND s.status!='empty' AND NOT EXISTS(
                 SELECT 1 FROM processing_attempts a WHERE a.recording_id=s.recording_id
                 AND a.stage='knowledge' AND a.status='running') AND
                 ((? != '' AND s.status='queued') OR (? != '' AND s.embedding_error='' AND EXISTS(

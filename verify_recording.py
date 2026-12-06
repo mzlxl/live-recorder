@@ -198,8 +198,8 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
                     print("[采集] WASAPI 系统输出回环已启动")
                 else:
                     capture = BrowserAudioCapture(page, ffmpeg, str(first_part))
-                    started = capture.start()
-                    print(f"[采集] 启动成功，格式 {started.get('mime')}，音源 {started.get('elements')} 个")
+                    capture.start()
+                    print("[采集] 浏览器采集已启动")
                     capture.wait(seconds)
                     assert capture._chunks > 0, "录制期间没有音频回传"
                     capture.rotate(str(first_part), str(out_path), str(work / "tail.webm"), lambda *_: True)

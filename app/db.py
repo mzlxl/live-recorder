@@ -11,6 +11,18 @@ DB_PATH = os.path.join(BASE_DIR, "storage", "recorder.db")
 STORAGE_DIR = os.path.join(BASE_DIR, "storage", "recordings")
 # 录音库只展示最近 5000 条，避免深分页拖慢查询。
 RECORDINGS_VIEW_LIMIT = 5000
+MIN_TRANSCRIPT_SECONDS = 10
+# 录制中以已封存的真实音频时长为准，整场保存后以最终音频时长为准。
+TRANSCRIPT_ELIGIBLE = f"""(
+    (r.status='completed' AND r.duration >= {MIN_TRANSCRIPT_SECONDS})
+    OR (r.status IN ('recording','stopping','saving') AND (
+        SELECT COALESCE(SUM(duration),0) FROM recording_parts
+        WHERE recording_id=r.id AND ready=1 AND file_size>0) >= {MIN_TRANSCRIPT_SECONDS})
+)"""
+
+
+def is_short_recording(record):
+    return record["status"] == "completed" and (record["duration"] or 0) < MIN_TRANSCRIPT_SECONDS
 
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(STORAGE_DIR, exist_ok=True)
@@ -328,17 +340,15 @@ def replace_parts(rec_id, parts):
         )
 
 
-def queue_part_transcript(rec_id, part_index):
-    """为一个已就绪分片建立转写作业；重复调用幂等。"""
+def queue_part_transcript(rec_id):
+    """录音达到最短时长后，为所有已就绪分片建立转写作业。"""
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        ready = c.execute("""SELECT 1 FROM recording_parts
-                             WHERE recording_id=? AND part_index=? AND ready=1 AND file_size>0""",
-                          (rec_id, part_index)).fetchone()
-        if not ready:
-            return False
-        changed = c.execute("""INSERT OR IGNORE INTO part_transcripts(recording_id,part_index,status)
-                               VALUES(?,?,'queued')""", (rec_id, part_index)).rowcount
+        changed = c.execute(f"""INSERT OR IGNORE INTO part_transcripts(recording_id,part_index,status)
+                                SELECT f.recording_id,f.part_index,'queued' FROM recording_parts f
+                                JOIN recordings r ON r.id=f.recording_id
+                                WHERE r.id=? AND f.ready=1 AND f.file_size>0 AND {TRANSCRIPT_ELIGIBLE}""",
+                            (rec_id,)).rowcount
         if changed:
             c.execute("""INSERT OR IGNORE INTO transcripts(recording_id,status)
                          VALUES(?,'running')""", (rec_id,))
@@ -347,13 +357,13 @@ def queue_part_transcript(rec_id, part_index):
 
 def claim_part_transcript(engine=None):
     """领取一个分片转写任务，并同步占用该录音的转写阶段租约。"""
-    query = """SELECT p.recording_id,p.part_index,p.paragraphs,p.processed,
+    query = f"""SELECT p.recording_id,p.part_index,p.paragraphs,p.processed,
                       r.file_path,r.duration,f.file_path AS part_path,
                       f.start_offset,f.duration AS part_duration
                FROM part_transcripts p
                JOIN recording_parts f ON f.recording_id=p.recording_id AND f.part_index=p.part_index
                JOIN recordings r ON r.id=p.recording_id
-               WHERE p.status='queued' AND f.ready=1 AND f.file_size>0
+               WHERE p.status='queued' AND f.ready=1 AND f.file_size>0 AND {TRANSCRIPT_ELIGIBLE}
                ORDER BY p.recording_id,p.part_index LIMIT 1"""
     # 队列为空时只读返回，不抢写锁
     with _conn() as c:
@@ -502,7 +512,7 @@ def finish_recording(rec_id, file_path, duration, file_size, status="completed",
                WHERE id=?""",
             (now_str(), duration, file_path, file_size, status, error, status, rec_id),
         )
-        if status == "completed" and file_size > 0:
+        if status == "completed" and file_size > 0 and duration >= MIN_TRANSCRIPT_SECONDS:
             c.execute("INSERT OR IGNORE INTO transcripts(recording_id) VALUES(?)", (rec_id,))
         return True
 
@@ -540,9 +550,10 @@ def claim_transcript(engine=None):
     part_job = claim_part_transcript(engine)
     if part_job:
         return part_job
-    query = """SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
-               JOIN recordings ON id=recording_id
-               WHERE transcripts.status='queued' AND recordings.status='completed'
+    query = f"""SELECT recording_id,file_path,duration,processed,paragraphs FROM transcripts
+               JOIN recordings r ON r.id=recording_id
+               WHERE transcripts.status='queued' AND r.status='completed'
+                 AND r.duration >= {MIN_TRANSCRIPT_SECONDS}
                ORDER BY recording_id LIMIT 1"""
     # 队列为空时只读返回，不抢写锁
     with _conn() as c:
@@ -612,8 +623,8 @@ def recover_transcripts():
 def request_transcript(rec_id):
     with _conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        changed = c.execute("""INSERT INTO transcripts(recording_id)
-                     SELECT id FROM recordings WHERE id=? AND status='completed'
+        changed = c.execute(f"""INSERT INTO transcripts(recording_id)
+                     SELECT id FROM recordings WHERE id=? AND status='completed' AND duration >= {MIN_TRANSCRIPT_SECONDS}
                      ON CONFLICT(recording_id) DO UPDATE SET status='queued', error='', paragraphs=NULL, processed=0,
                                                             transcript_chars=0, transcript_size=0
                      WHERE status='failed'""", (rec_id,)).rowcount

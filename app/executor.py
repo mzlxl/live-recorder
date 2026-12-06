@@ -419,7 +419,7 @@ def _rotate_segment(task_id):
             if size <= 0:
                 return False
             db.upsert_part(rec_id, index, path, offset, duration, size, ready=1)
-            if db.queue_part_transcript(rec_id, index):
+            if db.queue_part_transcript(rec_id):
                 logging.getLogger("uvicorn.error").info("录音 %s 第 %s 段已完成，转写已排队", rec_id, index + 1)
             return True
         except Exception:
@@ -594,6 +594,15 @@ def _do_record(task):
                 viewport={"width": 1280, "height": 800},
                 locale="zh-CN",
             )
+            capture = None
+            browser_binding = None
+            if not system_audio:
+                def on_browser_chunk(source, data):
+                    if isinstance(capture, BrowserAudioCapture):
+                        capture._on_chunk(source, data)
+
+                # 在空上下文注册，避免等待直播页面或其子帧响应绑定请求。
+                browser_binding = BrowserAudioCapture.bind(ctx, on_browser_chunk)
             page = ctx.new_page()
             apply_stealth(page)
 
@@ -617,7 +626,6 @@ def _do_record(task):
             rec_id = db.create_recording(task_id)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = os.path.join(config.STORAGE_DIR, f"task{task_id}_{ts}.m4a")
-            capture = None
             if system_audio:
                 ffmpeg_proc = subprocess.Popen(
                     recorder.ffmpeg_cmd(out_path, ffmpeg_bin),
@@ -636,7 +644,8 @@ def _do_record(task):
                     raw_dir = Path(config.STORAGE_DIR).parent / "capture_raw"
                     raw_dir.mkdir(parents=True, exist_ok=True)
                     raw_path = str(raw_dir / (Path(out_path).stem + ".webm"))
-                    capture = BrowserAudioCapture(page, ffmpeg_bin, out_path, raw_path=raw_path)
+                    capture = BrowserAudioCapture(page, ffmpeg_bin, out_path,
+                                                  raw_path=raw_path, binding=browser_binding)
                 with db._conn() as conn:
                     conn.execute("UPDATE recordings SET file_path=?,raw_path=? WHERE id=?",
                                  (out_path, raw_path, rec_id))
@@ -663,6 +672,10 @@ def _do_record(task):
                 st = _run_state.get(task_id, {})
                 if st.get("stop"):
                     stop_reason = "手动停止"
+                    break
+                if isinstance(capture, BrowserAudioCapture) and capture.failure_reason:
+                    stop_reason = capture.failure_reason
+                    capture_failed = True
                     break
                 # 每小时封存一段并立即开始下一段，已保存的段可边录边转
                 if (not st.get("paused") and st.get("segment_start")
@@ -735,7 +748,11 @@ def _do_record(task):
                         try:
                             capture.wait(interval)
                         except PlaywrightError as exc:
-                            stop_reason = f"浏览器采集连接已断开（{type(exc).__name__}）"
+                            stop_reason = capture.failure_reason or f"浏览器采集连接已断开（{type(exc).__name__}）"
+                            capture_failed = True
+                            break
+                        if capture.failure_reason:
+                            stop_reason = capture.failure_reason
                             capture_failed = True
                             break
                     else:
@@ -864,8 +881,7 @@ def _do_record(task):
             if db.finish_recording(rec_id, final_path, duration, final_size, status="completed",
                                    error=save_warning, attempt=attempt):
                 if segmented:
-                    if not tail_error:
-                        db.queue_part_transcript(rec_id, live_state["segment_index"])
+                    db.queue_part_transcript(rec_id)
                     db.finish_partial_transcript(rec_id)
                 else:
                     _build_parts(rec_id, out_path, duration)

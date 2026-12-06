@@ -43,6 +43,7 @@ const transcriptStates = {
   completed: "文稿已就绪",
   failed: "转写失败",
   unavailable: "尚未转写",
+  skipped: "录音不足 10 秒，已跳过转写",
 };
 let tasks = [],
   records = [],
@@ -240,7 +241,7 @@ function recordingLabel(r) {
   if (isTranscriptOnly(r)) return "仅保留文稿";
   const stages = r.processing;
   if (stages) {
-    if (stages.save.status !== "completed") return stageStatus("save", stages.save);
+    if (stages.save.status !== "completed" || stages.save.error) return stageStatus("save", stages.save);
     if (stages.transcript.status !== "completed") return stageStatus("transcript", stages.transcript);
     return stageStatus("knowledge", stages.knowledge);
   }
@@ -375,7 +376,8 @@ function renderWorkspace() {
     openReader(record, true);
   } else {
     updateProcessing(record);
-    if (record.transcript_status && readerState !== record.transcript_status) loadTranscript();
+    const transcriptStatus = record.processing?.transcript?.status || record.transcript_status;
+    if (transcriptStatus && readerState !== transcriptStatus) loadTranscript();
   }
 }
 async function refresh() {
@@ -751,12 +753,13 @@ const processingLabels = {
   save: ["录音保存", { recording: "录制中", stopping: "正在停止录制", saving: "已停止采集，正在保存",
     queued: "等待重新保存", running: "正在重新保存", completed: "已保存", failed: "保存失败" }, "重试保存"],
   transcript: ["转文字", { waiting: "等待音频", queued: "等待转写", running: "转写中",
-    completed: "文稿已就绪", failed: "转写失败" }, "重试转写"],
+    completed: "文稿已就绪", failed: "转写失败", skipped: "音频不足 10 秒，已跳过" }, "重试转写"],
   knowledge: ["知识沉淀", { unlinked: "未关联知识库", waiting: "等待文稿", queued: "待沉淀",
     running: "沉淀中", completed: "已沉淀", failed: "沉淀失败", empty: "没有可沉淀的文稿",
-    unconfigured: "等待模型配置" }, "重试沉淀"],
+    unconfigured: "等待模型配置", skipped: "音频不足 10 秒，已跳过" }, "重试沉淀"],
 };
 function stageStatus(stage, state) {
+  if (stage === "save" && state.status === "completed" && state.error) return "已保存部分音频";
   const title = processingLabels[stage][1][state.status] || state.status;
   return state.auto_exhausted ? title + " · 自动重试已结束" : title;
 }
@@ -1230,7 +1233,7 @@ if (typeof BroadcastChannel !== 'undefined') {
 setInterval(() => {
   if (pollLeader && !document.hidden) {
     refresh();
-    if (reading && !["completed", "failed", "unavailable"].includes(readerState)) loadTranscript();
+    if (reading && !["completed", "failed", "unavailable", "skipped"].includes(readerState)) loadTranscript();
   }
 }, 10000);
 setInterval(() => {

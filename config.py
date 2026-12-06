@@ -163,7 +163,7 @@ if platform.system() == "Linux":
         "--disable-software-rasterizer",       # 禁用软件光栅化，降低 CPU
         "--disable-features=VizDisplayCompositor",  # 减少视频合成开销
         "--blink-settings=imagesEnabled=false",    # 不加载图片，省内存
-        "--js-flags=--max-old-space-size=128",     # 限制 JS 堆内存，防止页面膨胀
+        "--js-flags=--max-old-space-size=384",     # 为直播播放器留出 JS 堆空间，避免 128 MiB 上限触发页面崩溃
     ]
 
 # 浏览器 UA

@@ -158,9 +158,53 @@ class ProcessingTests(unittest.TestCase):
         self.assertFalse(processing.retry(rec_id, "save"))
         self.assertTrue(processing.save_retry())
         self.assertEqual(db.get_recording(rec_id)["status"], "completed")
-        self.assertEqual(db.get_transcript(rec_id)["status"], "queued")
+        self.assertEqual(db.get_transcript(rec_id)["status"], "unavailable")
         self.assertFalse(source.exists())
         self.assertGreaterEqual(probe_audio(ffmpeg, target)["duration"], 1.9)
+
+    def test_short_recording_skips_processing_and_keeps_history(self):
+        from app.main import api_request_transcript, api_transcript
+        from fastapi import HTTPException
+
+        audio = self.audio / "short.m4a"
+        audio.write_bytes(b"fixture")
+        rec_id = db.create_recording(self.task)
+        db.finish_recording(rec_id, str(audio), 9.99, audio.stat().st_size)
+        self.assertIsNone(db.claim_transcript())
+        self.assertFalse(db.request_transcript(rec_id))
+        with self.assertRaises(HTTPException) as error:
+            api_request_transcript(rec_id)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(api_transcript(rec_id)["status"], "skipped")
+        stages = processing.attach([db.get_recording(rec_id)])[0]["processing"]
+        self.assertEqual([stages[s]["status"] for s in ("save", "transcript", "knowledge")],
+                         ["completed", "skipped", "skipped"])
+        with db._conn() as conn:
+            conn.execute("INSERT INTO transcripts(recording_id,status,paragraphs,processed) VALUES(?,'completed',?,9.99)",
+                         (rec_id, '[[{"text":"历史文稿","start":0,"end":2}]]'))
+        self.assertEqual(api_transcript(rec_id)["status"], "completed")
+        self.assertFalse(knowledge.ingest())
+        with db._conn() as conn:
+            conn.execute("""INSERT INTO knowledge_sources(recording_id,knowledge_base_id,status,version)
+                            VALUES(?,?,'queued','fixture')""",
+                         (rec_id, self.base))
+        with patch.object(knowledge, "chat") as chat:
+            self.assertFalse(knowledge.enrich())
+            chat.assert_not_called()
+        self.assertFalse(processing.retry(rec_id, "knowledge"))
+
+    def test_exact_boundary_queues_whole_recording_and_live_parts(self):
+        live = db.create_recording(self.task)
+        db.upsert_part(live, 0, "first.m4a", 0, 9.99, 100)
+        self.assertFalse(db.queue_part_transcript(live))
+        db.upsert_part(live, 1, "second.m4a", 9.99, 0.01, 100)
+        self.assertTrue(db.queue_part_transcript(live))
+        self.assertFalse(db.queue_part_transcript(live))
+        self.assertIsNotNone(db.get_part_transcript(live, 0))
+        self.assertIsNotNone(db.get_part_transcript(live, 1))
+        whole = db.create_recording(self.task)
+        db.finish_recording(whole, "whole.m4a", 10, 100)
+        self.assertEqual(db.get_transcript(whole)["status"], "queued")
 
 
 if __name__ == "__main__":

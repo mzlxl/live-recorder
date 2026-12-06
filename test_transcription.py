@@ -38,10 +38,11 @@ class TranscriptTests(unittest.TestCase):
     def test_failed_retry_and_delete(self):
         db.finish_recording(self.rec, "", 0, 0, "failed", "设备缺失")
         self.assertIsNone(db.claim_transcript())
-        db.finish_recording(self.rec, "missing.m4a", 1, 2)
+        db.finish_recording(self.rec, "missing.m4a", 10, 2)
         stopping = threading.Event()
         job = db.claim_transcript()
-        with patch.dict("os.environ", {"RECORDER_WHISPER_CPP_MODEL": ""}), \
+        with patch.object(transcription, "current_engine", return_value="local"), \
+             patch.object(transcription.config, "transcript_backend", return_value=("desktop", None)), \
              patch.object(db, "claim_transcript", return_value=job), \
              self.assertLogs(level="ERROR"):
             transcription.dispatch(stopping)
@@ -55,7 +56,7 @@ class TranscriptTests(unittest.TestCase):
 
     def test_old_recording_and_empty_result(self):
         with db._conn() as c:
-            c.execute("UPDATE recordings SET status='completed',file_size=4 WHERE id=?", (self.rec,))
+            c.execute("UPDATE recordings SET status='completed',duration=10,file_size=4 WHERE id=?", (self.rec,))
         db.init_db()
         db.request_transcript(self.rec)
         self.assertEqual(db.claim_transcript()["recording_id"], self.rec)

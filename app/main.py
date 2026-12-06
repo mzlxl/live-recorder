@@ -555,9 +555,12 @@ async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
 
 @app.get("/api/recordings/{rec_id}/transcript")
 def api_transcript(rec_id: int):
-    if not db.get_recording(rec_id):
+    rec = db.get_recording(rec_id)
+    if not rec:
         raise HTTPException(404, "录音不存在")
     result = db.get_transcript(rec_id)
+    if db.is_short_recording(rec) and result["status"] != "completed":
+        result.update(status="skipped", error="", paragraphs=None)
     result["paragraphs"] = json.loads(result["paragraphs"] or "[]")
     for group in result["paragraphs"]:
         for sentence in group:
@@ -570,6 +573,8 @@ def api_request_transcript(rec_id: int):
     rec = db.get_recording(rec_id)
     if not rec:
         raise HTTPException(404, "录音不存在")
+    if db.is_short_recording(rec):
+        raise HTTPException(409, f"录音不足 {db.MIN_TRANSCRIPT_SECONDS} 秒，已跳过转写")
     if rec["status"] != "completed" or not with_file_info(rec)["file_exists"]:
         raise HTTPException(409, "需要已完成且文件可用的录音")
     if db.get_transcript(rec_id)["status"] == "unavailable" and db.request_transcript(rec_id):

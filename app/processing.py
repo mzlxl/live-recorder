@@ -78,6 +78,7 @@ def statuses(row, chat_enabled, embedding_enabled, now):
     floor, ceiling = recovery_window(next_scan)
     available = not archived and original == "completed" and audio_exists(row["file_path"])
     ready = row["transcript_status"] == "completed"
+    short = db.is_short_recording(row)
     save_status = "completed" if archived else original
     if save_status == "recording" and executor.stopping_recording(row["task_id"]) == row["id"]:
         save_status = "stopping"
@@ -112,7 +113,11 @@ def statuses(row, chat_enabled, embedding_enabled, now):
     result = {}
     for stage, (state, error, retryable) in states.items():
         attempt = row["attempts"].get(stage)
-        if attempt and attempt["status"] in ("queued", "running") and not archived:
+        if short and stage != "save":
+            retryable = False
+            if state != "completed":
+                state, error = "skipped", ""
+        elif attempt and attempt["status"] in ("queued", "running") and not archived:
             if stage != "save" or state not in ("stopping", "saving"):
                 state = attempt["status"]
         count = row["counts"].get(stage, 0)
@@ -261,7 +266,7 @@ def save_retry(stopping=None):
             raise ValueError("未找到 ffmpeg")
         timeout = min(14400, max(180, (row["duration"] or 0) * 2))
         duration = convert_audio(ffmpeg, raw, path, timeout, heartbeat)
-        if db.finish_recording(rec_id, path, duration, Path(path).stat().st_size, attempt=attempt):
+        if db.finish_recording(rec_id, path, int(duration), Path(path).stat().st_size, attempt=attempt):
             try:
                 Path(raw).unlink(missing_ok=True)
             except OSError:

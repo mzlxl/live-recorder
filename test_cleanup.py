@@ -33,7 +33,7 @@ class CleanupTests(unittest.TestCase):
         rec = db.create_recording(self.task)
         path = self.store / f"{rec}.m4a"
         path.write_bytes(b"audio")
-        db.finish_recording(rec, str(path), 2, path.stat().st_size)
+        db.finish_recording(rec, str(path), 12, path.stat().st_size)
         with db._conn() as conn:
             conn.execute("UPDATE recordings SET end_time=? WHERE id=?", (end, rec))
             conn.execute(
@@ -52,7 +52,7 @@ class CleanupTests(unittest.TestCase):
         db.init_db()
         stats = api_dashboard()
         self.assertEqual((stats["lifetime_count"], stats["lifetime_duration"], stats["lifetime_audio_size"]),
-                         (1, 2, audio_size))
+                         (1, 12, audio_size))
         self.assertEqual(stats["remaining_audio_size"], audio_size)
         path.unlink()
         self.assertEqual(api_dashboard()["remaining_audio_size"], 0)

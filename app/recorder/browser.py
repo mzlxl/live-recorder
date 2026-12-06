@@ -87,7 +87,8 @@ _START_JS = """() => {
                 this.rec.start(1000);
             }
             if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-            return {mime: this.rec.mimeType, elements: count};
+            if (!this.rec.mimeType) throw new Error('浏览器不支持音频录制（需要 Chromium/Edge）');
+            return true;
         },
     };
     window.__lrCapture = capture;
@@ -130,14 +131,12 @@ _STOP_JS = """(finalize) => {
     }
     if (!finalize) return c.flushed;
     if (!c.finalizing) {
-        c.finalizing = c.stopping.finally(async () => {
+        c.finalizing = c.stopping.finally(() => {
             clearInterval(c.scan);
             c.observer.disconnect();
-            try {
-                await c.ctx.close();
-            } finally {
-                window.__lrCapture = null;
-            }
+            window.__lrCapture = null;
+            // 只等待录音分片回传。音频设备的关闭由浏览器异步完成。
+            c.ctx.close().catch(() => {});
         });
         c.finalizing.catch(() => {});
     }
@@ -201,7 +200,7 @@ def audio_duration(ffmpeg_bin, path):
     clock = re.search(r"Duration: (\d+):(\d+):([\d.]+)", metadata.stderr)
     if not clock or "Audio:" not in metadata.stderr or not os.path.getsize(path):
         raise ValueError("文件缺少可读取的音频时长或音轨")
-    return round(int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3]))
+    return int(clock[1]) * 3600 + int(clock[2]) * 60 + float(clock[3])
 
 
 class _NoopStdin:
@@ -217,13 +216,13 @@ class BrowserAudioCapture:
 
     is_browser_capture = True
 
-    def __init__(self, page, ffmpeg_bin, out_path, raw_path=None):
+    def __init__(self, page, ffmpeg_bin, out_path, raw_path=None, binding=None):
         self.page = page
         self.ffmpeg_bin = ffmpeg_bin
         self.out_path = out_path
         self.stdin = _NoopStdin()
         self.pid = -1
-        self._binding = "__lrChunk_" + uuid.uuid4().hex
+        self._binding = binding
         self._persistent = raw_path is not None
         if raw_path is None:
             fd, raw_path = tempfile.mkstemp(prefix="live_recorder_", suffix=".webm")
@@ -237,6 +236,7 @@ class BrowserAudioCapture:
         self._done = False
         self._returncode = None
         self._error = ""
+        self.failure_reason = ""
         self._chunks = 0
         self.last_chunk_at = time.monotonic()
         self._paused = False
@@ -267,20 +267,33 @@ class BrowserAudioCapture:
             self._chunks += 1
             self.last_chunk_at = time.monotonic()
 
+    @staticmethod
+    def bind(target, on_chunk):
+        binding = "__lrChunk_" + uuid.uuid4().hex
+        target.expose_binding(binding, on_chunk)
+        return binding
+
     def start(self):
-        self.page.expose_binding(self._binding, self._on_chunk)
+        self.page.on("crash", self._page_crashed)
+        self.page.on("close", self._page_closed)
+        if self._binding is None:
+            self._binding = self.bind(self.page, self._on_chunk)
         self.page.wait_for_function(
             "(name) => { window.__lrChunk = (data) => window[name](data); return true; }",
             arg=self._binding,
             timeout=10000,
         )
-        return self._start_recorder()
+        self._start_recorder()
+
+    def _page_crashed(self, _page):
+        self.failure_reason = "Chromium 直播页面崩溃"
+
+    def _page_closed(self, _page):
+        if not self._done and not self.failure_reason:
+            self.failure_reason = "直播页面已关闭"
 
     def _start_recorder(self):
-        info = self.page.wait_for_function(_START_JS, timeout=10000).json_value()
-        if not info or not info.get("mime"):
-            raise RuntimeError("浏览器不支持音频录制（需要 Chromium/Edge）")
-        return info
+        self.page.wait_for_function(_START_JS, timeout=10000)
 
     def wait(self, seconds):
         # Playwright 同步 API 只在调用期间分发 expose_binding 回调。
@@ -290,7 +303,7 @@ class BrowserAudioCapture:
         try:
             state = self.page.wait_for_function(_STATUS_JS, timeout=10000).json_value()
         except Exception as exc:
-            state = {"page": type(exc).__name__}
+            state = {"page": str(exc).split("\n", 1)[0]}
         return f"已落盘分片={self._chunks}，浏览器状态={state}"
 
     def pause(self):
@@ -359,11 +372,12 @@ class BrowserAudioCapture:
             return
         self._done = True
         started = time.monotonic()
-        try:
-            self.page.wait_for_function(_STOP_JS, arg=True, timeout=10000)
-        except Exception as exc:
-            if not allow_error:
-                self._error = f"停止浏览器采集失败: {exc}"
+        if not self.failure_reason:
+            try:
+                self.page.wait_for_function(_STOP_JS, arg=True, timeout=10000)
+            except Exception as exc:
+                if not allow_error:
+                    self._error = f"停止浏览器采集失败: {exc}"
         self._raw.close()
         if self.on_flushed:
             self.on_flushed()
