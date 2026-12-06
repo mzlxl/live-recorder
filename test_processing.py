@@ -2,13 +2,15 @@
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import config
-from app import cleanup, db, executor, knowledge, processing
+from app import cleanup, db, executor, knowledge, processing, transcription, worker
 from app.recorder import detect_ffmpeg
 from verify_recording import probe_audio
 
@@ -161,6 +163,86 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(db.get_transcript(rec_id)["status"], "unavailable")
         self.assertFalse(source.exists())
         self.assertGreaterEqual(probe_audio(ffmpeg, target)["duration"], 1.9)
+
+    def test_save_worker_wakes_on_enqueue_and_resource_release_and_drains(self):
+        ffmpeg = detect_ffmpeg()
+        self.assertIsNotNone(ffmpeg)
+        fixture = self.raw / "fixture.webm"
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                        str(fixture)], check=True, timeout=15)
+        ids = []
+        for index in range(2):
+            rec_id = db.create_recording(self.task)
+            raw = self.raw / f"queued{index}.webm"
+            target = self.audio / f"queued{index}.m4a"
+            raw.write_bytes(fixture.read_bytes())
+            with db._conn() as conn:
+                conn.execute("UPDATE recordings SET raw_path=?,file_path=? WHERE id=?",
+                             (str(raw), str(target), rec_id))
+            if index == 0:
+                db.finish_recording(rec_id, str(target), 2, 0, "failed", "验收")
+            ids.append(rec_id)
+
+        stopping = threading.Event()
+        idle = threading.Event()
+        occupied = threading.Event()
+        blocked = threading.Event()
+        release = threading.Event()
+        dispatch = processing.dispatch
+
+        def check_save(event):
+            result = dispatch(event)
+            if not idle.is_set():
+                idle.set()
+            elif occupied.is_set() and not release.is_set():
+                blocked.set()
+            return result
+
+        def transcribe(*args):
+            occupied.set()
+            release.wait(8)
+
+        with (
+            patch.object(worker, "_shutdown", stopping),
+            patch.object(worker, "_save_ready", threading.Event()),
+            patch.object(worker, "POLL_INTERVAL", 60),
+            patch.object(executor, "low_memory_slot", executor._LowMemoryGate()),
+            patch.object(executor, "recording_requested", threading.Event()),
+            patch.object(processing, "dispatch", check_save),
+            patch.object(config, "transcript_backend", return_value=("whisper_cpp", "fixture")),
+            patch.object(transcription, "current_engine", return_value="local"),
+            patch.object(transcription, "process", transcribe),
+            patch.object(db, "claim_transcript", return_value={"recording_id": 99}),
+        ):
+            save_thread = threading.Thread(target=worker._save_loop, daemon=True)
+            transcript_thread = threading.Thread(target=transcription.dispatch, args=(stopping,), daemon=True)
+            save_thread.start()
+            transcript_thread.start()
+            try:
+                self.assertTrue(idle.wait(3))
+                self.assertTrue(occupied.wait(3))
+                self.assertTrue(processing.retry(ids[0], "save"))
+                self.assertTrue(blocked.wait(3))
+                self.assertTrue(processing.interrupt_recording(self.task, ids[1], "测试中断"))
+                self.assertEqual([db.get_recording(r)["status"] for r in ids], ["failed", "failed"])
+                release.set()
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    if all(db.get_recording(r)["status"] == "completed" for r in ids):
+                        break
+                    time.sleep(.02)
+                self.assertEqual([db.get_recording(r)["status"] for r in ids], ["completed", "completed"])
+                with db._conn() as conn:
+                    saved = conn.execute("""SELECT recording_id FROM processing_attempts
+                                             WHERE stage='save' AND status='completed' ORDER BY id""").fetchall()
+                self.assertEqual([row[0] for row in saved], ids)
+            finally:
+                release.set()
+                stopping.set()
+                worker.wake_save()
+                save_thread.join(3)
+                transcript_thread.join(3)
+            self.assertFalse(save_thread.is_alive())
 
     def test_short_recording_skips_processing_and_keeps_history(self):
         from app.main import api_request_transcript, api_transcript

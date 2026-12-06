@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""后台调度器：长任务与短任务分线程轮询，各线程内串行执行。"""
+"""后台调度器：转写与沉淀定期检查，恢复保存由事件唤醒。"""
 import logging
 import threading
 
@@ -14,12 +14,20 @@ def _long_handlers():
     )
 
 
-def _short_handlers():
+def _save_loop():
     from app import processing
-    return (
-        ("save", processing.dispatch),
-    )
 
+    while not _shutdown.is_set():
+        # 先清信号再检查持久队列，检查期间的新通知会留给下一轮。
+        _save_ready.clear()
+        try:
+            while not _shutdown.is_set() and processing.dispatch(_shutdown):
+                pass
+        except Exception:
+            logging.exception("后台保存任务执行失败")
+        if _shutdown.is_set():
+            return
+        _save_ready.wait(POLL_INTERVAL)
 
 class Dispatcher:
     """一个调度线程串行执行分配到的后台任务。"""
@@ -47,16 +55,22 @@ class Dispatcher:
 
 
 _shutdown = threading.Event()
+_save_ready = threading.Event()
 _long_dispatcher = Dispatcher("dispatcher-long", _long_handlers, _shutdown)
-_short_dispatcher = Dispatcher("dispatcher-short", _short_handlers, _shutdown)
+_save_thread = threading.Thread(target=_save_loop, name="dispatcher-short", daemon=True)
+
+
+def wake_save():
+    _save_ready.set()
 
 
 def start():
     _long_dispatcher.start()
-    _short_dispatcher.start()
+    _save_thread.start()
 
 
 def stop():
     _shutdown.set()
+    wake_save()
     _long_dispatcher.join()
-    _short_dispatcher.join()
+    _save_thread.join(timeout=5)

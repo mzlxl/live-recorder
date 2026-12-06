@@ -73,9 +73,11 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertTrue(executor._capture_policy[4])
         self.assertIsNotNone(executor.start_recording({"id": 5, "platform": "douyin", "anchor_home": ""}))
 
-        self._release_all()
-        for tid in (2, 3, 4):
-            self.assertTrue(self._wait_running(tid, False))
+        with patch.object(executor.worker, "wake_save") as wake_save:
+            self._release_all()
+            for tid in (2, 3, 4):
+                self.assertTrue(self._wait_running(tid, False))
+            wake_save.assert_called_once_with()
         self.assertEqual([], executor.active_tasks())
         self.assertEqual({}, executor._capture_policy)
         self.assertFalse(executor.recording_requested.is_set())

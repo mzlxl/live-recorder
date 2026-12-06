@@ -28,7 +28,7 @@ else:
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 import config
-from app import db, recording_process
+from app import db, recording_process, worker
 from app.stealth import apply_stealth
 from app.platforms import get_platform
 from app.recorder import current_recorder, detect_ffmpeg
@@ -393,6 +393,7 @@ def _record_reserved(task):
             _active_slots -= 1
             if _active_slots == 0:
                 recording_requested.clear()
+                worker.wake_save()
             _running.discard(task_id)
             _capture_policy.pop(task_id, None)
     return last_result.get(task_id, "")

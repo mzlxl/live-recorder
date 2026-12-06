@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import config
-from app import db, executor, knowledge
+from app import db, executor, knowledge, worker
 from app.recorder import detect_ffmpeg
 from app.recorder.browser import audio_duration, convert_audio
 
@@ -185,7 +185,9 @@ def retry(rec_id, stage, base_id=None, trigger="manual", now=None):
             if row["has_segments"]:
                 conn.execute("""UPDATE knowledge_sources SET status=CASE WHEN status='failed' THEN 'queued' ELSE status END,
                                 error='',embedding_error='' WHERE recording_id=?""", (rec_id,))
-        return True
+    if stage == "save":
+        worker.wake_save()
+    return True
 
 
 def expire_attempts(now=None):
@@ -259,9 +261,10 @@ def interrupt_recording(task_id, rec_id, reason):
         if not row["file_path"]:
             return False
         files, raw_files = _recovery_files(row["file_path"])
-        if files or raw_files:
-            return db.queue_attempt(conn, rec_id, "save", "watchdog")
-        return False
+        queued = bool(files or raw_files) and db.queue_attempt(conn, rec_id, "save", "watchdog")
+    if queued:
+        worker.wake_save()
+    return queued
 
 
 def recover_interrupted_recordings():
@@ -341,12 +344,15 @@ def _recover_audio(row, ffmpeg, timeout, heartbeat):
 
 
 def save_retry(stopping=None):
+    select_save = """SELECT r.*,a.trigger AS save_trigger FROM recordings r
+                     JOIN processing_attempts a ON a.recording_id=r.id
+                     WHERE a.stage='save' AND a.status='queued' AND r.status='failed'
+                     ORDER BY a.id LIMIT 1"""
     with db._conn() as conn:
+        if conn.execute(select_save).fetchone() is None:
+            return False
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("""SELECT r.*,a.trigger AS save_trigger FROM recordings r
-                             JOIN processing_attempts a ON a.recording_id=r.id
-                             WHERE a.stage='save' AND a.status='queued' AND r.status='failed'
-                             ORDER BY a.id LIMIT 1""").fetchone()
+        row = conn.execute(select_save).fetchone()
         if row is None:
             return False
         rec_id = row["id"]
@@ -392,17 +398,18 @@ def save_retry(stopping=None):
 
 
 def dispatch(stopping):
-    """执行一次保存重试检查（由统一调度器调用，不自行循环）。"""
+    """资源允许时处理一条保存任务，返回是否处理了任务。"""
     if stopping.is_set() or executor.recording_requested.is_set():
-        return
+        return False
     if executor.low_memory_slot.acquire(blocking=False):
         try:
             if not executor.recording_requested.is_set():
-                save_retry(stopping)
+                return save_retry(stopping)
         except (OSError, ValueError, sqlite3.Error):
             logging.exception("补偿保存任务执行失败")
         finally:
             executor.low_memory_slot.release()
+    return False
 
 
 def start():

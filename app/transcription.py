@@ -14,7 +14,7 @@ from pathlib import Path
 from opencc import OpenCC
 
 import config
-from app import db, executor
+from app import db, executor, worker
 from app.recorder import detect_ffmpeg
 
 
@@ -229,6 +229,7 @@ def dispatch(stopping):
                         process(job, model_file, stopping, backend)
             finally:
                 executor.low_memory_slot.release()
+                worker.wake_save()
     else:
         job = db.claim_transcript(engine)
         if job:
