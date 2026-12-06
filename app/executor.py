@@ -25,7 +25,7 @@ if _IS_WINDOWS:
 else:
     wintypes = None
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 import config
 from app import db
@@ -417,17 +417,19 @@ def _rotate_segment(task_id):
         try:
             size = os.path.getsize(path) if os.path.isfile(path) else 0
             if size <= 0:
-                return
-            db.upsert_part(rec_id, index, path, offset, elapsed, size, ready=1)
+                return False
+            db.upsert_part(rec_id, index, path, offset, duration, size, ready=1)
             if db.queue_part_transcript(rec_id, index):
                 logging.getLogger("uvicorn.error").info("录音 %s 第 %s 段已完成，转写已排队", rec_id, index + 1)
+            return True
         except Exception:
             logging.exception("录音 %s 第 %s 段落库失败", rec_id, index + 1)
+            return False
 
     if isinstance(proc, BrowserAudioCapture):
         raw_dir = Path(config.STORAGE_DIR).parent / "capture_raw"
         next_raw = str(raw_dir / (Path(next_out).stem + ".webm"))
-        proc.rotate(part_path, next_raw, lambda path, duration, size: register(path, duration))
+        proc.rotate(part_path, next_out, next_raw, lambda path, duration, size: register(path, duration))
         st["raw_path"] = next_raw
         # 旧 raw 会由后台转码线程删除，必须把当前分片路径回写数据库，
         # 否则保存失败后的重试会指向已不存在的文件。
@@ -666,7 +668,11 @@ def _do_record(task):
                 if (not st.get("paused") and st.get("segment_start")
                         and time.monotonic() - st["segment_start"] >= config.PART_SECONDS):
                     try:
-                        ffmpeg_proc, capture = _rotate_segment(task_id)
+                        rotated_proc, rotated_capture = _rotate_segment(task_id)
+                        if rotated_proc is None:
+                            stop_reason = "手动停止"
+                            break
+                        ffmpeg_proc, capture = rotated_proc, rotated_capture
                         st = _run_state.get(task_id, {})
                         out_path = st["out_path"]
                         last_chunk_count = getattr(ffmpeg_proc, "_chunks", None)
@@ -694,14 +700,16 @@ def _do_record(task):
                     stop_reason = "超出任务扫描时间窗口"
                     break
                 # 浏览器分片长时间不增长说明采集已失效，否则会产出莫名其妙的短录音
-                if config.AUDIO_STALL_TIMEOUT > 0 and hasattr(ffmpeg_proc, "last_chunk_at"):
+                if config.AUDIO_STALL_TIMEOUT > 0 and isinstance(capture, BrowserAudioCapture):
                     now_mono = time.monotonic()
-                    chunk_count = getattr(ffmpeg_proc, "_chunks", 0)
-                    if chunk_count != last_chunk_count:
+                    chunk_count = capture._chunks
+                    if st.get("paused") or chunk_count != last_chunk_count:
                         last_chunk_count = chunk_count
                         last_chunk_at = now_mono
                     elif now_mono - last_chunk_at > config.AUDIO_STALL_TIMEOUT:
                         stop_reason = "音频分片停滞超过 %ss" % config.AUDIO_STALL_TIMEOUT
+                        logging.getLogger("uvicorn.error").warning(
+                            "录音 %s %s：%s", rec_id, stop_reason, capture.describe_status())
                         capture_failed = True
                         break
                 if not st.get("paused"):
@@ -722,7 +730,18 @@ def _do_record(task):
                     st = _run_state.get(task_id, {})
                     if st.get("stop") or st.get("sync_capture"):
                         break
-                    time.sleep(min(0.5, config.POLL_INTERVAL))
+                    interval = min(0.5, config.POLL_INTERVAL)
+                    if isinstance(capture, BrowserAudioCapture):
+                        try:
+                            capture.wait(interval)
+                        except PlaywrightError as exc:
+                            stop_reason = f"浏览器采集连接已断开（{type(exc).__name__}）"
+                            capture_failed = True
+                            break
+                    else:
+                        time.sleep(interval)
+                if capture_failed:
+                    break
 
             if stop_reason == "未知" and ffmpeg_proc.poll() is not None:
                 stop_reason = "采集进程提前退出"
@@ -747,7 +766,6 @@ def _do_record(task):
             if isinstance(capture, BrowserAudioCapture):
                 capture.on_flushed = saving
                 capture.save_heartbeat = heartbeat
-                capture.wait_rotations()
             stderr_text = ""
             _custom_capture = (getattr(ffmpeg_proc, "is_browser_capture", False)
                                or getattr(ffmpeg_proc, "is_loopback", False))
@@ -774,6 +792,8 @@ def _do_record(task):
                     stderr_text = ""
             _suspended_pids.discard(ffmpeg_proc.pid)
             saving()
+            if isinstance(capture, BrowserAudioCapture):
+                capture.wait_rotations(heartbeat=heartbeat)
 
             duration = int(time.time() - start_ts)
             size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
@@ -784,9 +804,8 @@ def _do_record(task):
 
             # 最后一段可能只写出容器头（下播瞬间没有音频帧），先判定它是否可用
             tail_error = ""
-            if capture_failed:
-                tail_error = "音频采集中断：" + stop_reason
-            elif size == 0 or ffmpeg_proc.poll() not in (0, None):
+            capture_warning = "音频采集中断：" + stop_reason if capture_failed else ""
+            if size == 0 or ffmpeg_proc.poll() not in (0, None):
                 tail_error = stderr_text if (capture and stderr_text) else _ffmpeg_error_hint(stderr_text, recorder)
             final_duration = 0
             if not tail_error:
@@ -796,6 +815,10 @@ def _do_record(task):
                                       else audio_duration(ffmpeg_bin, out_path))
                 except Exception as exc:
                     tail_error = str(exc)
+            if capture_warning and not final_duration and not tail_error:
+                tail_error = "已采集的音频时长不足以形成可用录音"
+            if capture_warning and tail_error:
+                tail_error = f"{capture_warning}；{tail_error}"
 
             # 先前封存的段已是独立可播放的有效音频；不能因为最后几十秒的空文件
             # 把整条录音判失败，否则几小时的录音会被全部丢弃。
@@ -814,11 +837,11 @@ def _do_record(task):
                 logging.getLogger("uvicorn.error").warning(
                     "录音 %s 最后一段无效（%s），改用已保存的 %d 段作为最终产物",
                     rec_id, tail_error, len(saved_parts))
-                duration = int(sum(float(p.get("duration") or 0) for p in saved_parts))
             else:
-                duration = int(total_offset + float(final_duration or 0)) if segmented else int(final_duration or 0)
+                duration = int(final_duration or 0)
 
             final_path, final_size = out_path, size
+            save_warning = tail_error or capture_warning
             if segmented:
                 if not tail_error:
                     db.upsert_part(rec_id, live_state["segment_index"], out_path, total_offset,
@@ -829,10 +852,17 @@ def _do_record(task):
                 ]
                 if _merge_parts(rec_id, parts, base_out_path, ffmpeg_bin):
                     final_path, final_size = base_out_path, os.path.getsize(base_out_path)
+                    duration = int(sum(float(p["duration"]) for p in parts))
+                    if len(parts) < live_state["segment_index"] + 1 and not save_warning:
+                        save_warning = "部分录音分段缺失，已合并可用分段"
                 elif parts:
                     # 合并失败也要保住有效分片，绝不回退到空尾段
                     final_path, final_size = parts[0]["file_path"], os.path.getsize(parts[0]["file_path"])
-            if db.finish_recording(rec_id, final_path, duration, final_size, status="completed", attempt=attempt):
+                    duration = int(parts[0]["duration"])
+                    merge_warning = "分段合并失败，完整音频未生成，已保留可用分段"
+                    save_warning = f"{save_warning}；{merge_warning}" if save_warning else merge_warning
+            if db.finish_recording(rec_id, final_path, duration, final_size, status="completed",
+                                   error=save_warning, attempt=attempt):
                 if segmented:
                     if not tail_error:
                         db.queue_part_transcript(rec_id, live_state["segment_index"])
@@ -850,8 +880,11 @@ def _do_record(task):
                 browser.close()
             except Exception:
                 logging.exception("录音 %s 保存成功后的浏览器关闭失败", rec_id)
+            if save_warning:
+                return f"已保存可用音频 {duration}s / {final_size} 字节（{save_warning}）"
             return f"录制完成 {duration}s / {final_size} 字节"
     except Exception as e:
+        logging.getLogger("uvicorn.error").exception("任务 %s 录制异常（录音 %s）", task_id, rec_id)
         # 异常路径必须关闭浏览器，否则 Chrome 进程泄漏（EPIPE/TargetClosedError 尤其常见）
         if browser is not None:
             try:

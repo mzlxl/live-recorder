@@ -16,9 +16,7 @@ import time
 import uuid
 
 _START_JS = """() => {
-    if (window.__lrCapture) {
-        return {mime: window.__lrCapture.rec.mimeType, elements: window.__lrCapture.count};
-    }
+    if (window.__lrCapture) return window.__lrCapture.start();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx || !window.MediaRecorder) throw new Error('当前浏览器不支持 Web Audio / MediaRecorder');
     const ctx = new AudioCtx();
@@ -55,7 +53,6 @@ _START_JS = """() => {
     observer.observe(document.documentElement, {childList: true, subtree: true});
     const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']
         .find(m => MediaRecorder.isTypeSupported(m)) || '';
-    const rec = new MediaRecorder(dest.stream, mime ? {mimeType: mime} : undefined);
     let pending = Promise.resolve();
     let chunkErrors = 0;
     const sendChunk = (data) => new Promise((resolve) => {
@@ -65,23 +62,36 @@ _START_JS = """() => {
             const value = String(reader.result || '');
             const comma = value.indexOf(',');
             // 单片失败只计数，绝不把 promise 链变成 rejected（否则后续分片永远停发）
-            Promise.resolve(window.__lrChunk(value.slice(comma + 1)))
+            Promise.resolve().then(() => window.__lrChunk(value.slice(comma + 1)))
                 .catch(() => { chunkErrors++; })
                 .then(resolve, resolve);
         };
         reader.readAsDataURL(data);
     });
-    rec.ondataavailable = (e) => {
-        if (!e.data || !e.data.size) return;
-        pending = pending.then(() => sendChunk(e.data), () => sendChunk(e.data));
-    };
-    rec.start(1000);
-    if (ctx.state === 'suspended') ctx.resume();
     const scan = setInterval(() => document.querySelectorAll('video,audio').forEach(connect), 1200);
-    window.__lrCapture = {ctx, dest, rec, observer, count, scan,
-                          drained: () => pending,
-                          errors: () => chunkErrors};
-    return {mime: rec.mimeType, elements: count};
+    const capture = {
+        ctx, observer, scan,
+        drained: () => pending,
+        errors: () => chunkErrors,
+        elements: () => count,
+        start() {
+            if (!this.rec || this.rec.state === 'inactive') {
+                this.rec = new MediaRecorder(dest.stream, mime ? {mimeType: mime} : undefined);
+                this.rec.ondataavailable = (e) => {
+                    if (e.data.size) {
+                        pending = pending.then(() => sendChunk(e.data)).catch(() => { chunkErrors++; });
+                    }
+                };
+                this.stopping = null;
+                this.flushed = false;
+                this.rec.start(1000);
+            }
+            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            return {mime: this.rec.mimeType, elements: count};
+        },
+    };
+    window.__lrCapture = capture;
+    return capture.start();
 }"""
 
 _PAUSE_JS = """() => {
@@ -99,7 +109,7 @@ _RESUME_JS = """() => {
     return c.rec.state;
 }"""
 
-_STOP_JS = """() => {
+_STOP_JS = """(finalize) => {
     const c = window.__lrCapture;
     if (!c) return true;
     if (!c.stopping) {
@@ -113,18 +123,36 @@ _STOP_JS = """() => {
             try {
                 await c.drained();
             } finally {
-                clearInterval(c.scan);
-                c.observer.disconnect();
-                try {
-                    await c.ctx.close();
-                } finally {
-                    window.__lrCapture = null;
-                }
+                c.flushed = true;
             }
         })();
         c.stopping.catch(() => {});
     }
-    return window.__lrCapture === null;
+    if (!finalize) return c.flushed;
+    if (!c.finalizing) {
+        c.finalizing = c.stopping.finally(async () => {
+            clearInterval(c.scan);
+            c.observer.disconnect();
+            try {
+                await c.ctx.close();
+            } finally {
+                window.__lrCapture = null;
+            }
+        });
+        c.finalizing.catch(() => {});
+    }
+    return false;
+}"""
+
+_STATUS_JS = """() => {
+    const c = window.__lrCapture;
+    const media = [...document.querySelectorAll('video,audio')];
+    return {
+        context: c?.ctx.state ?? 'missing', recorder: c?.rec?.state ?? 'missing',
+        connected: c?.elements() ?? 0, media: media.length,
+        playing: media.filter(m => !m.paused && !m.ended && m.readyState >= 2).length,
+        deliveryErrors: c?.errors() ?? 0,
+    };
 }"""
 
 
@@ -214,14 +242,17 @@ class BrowserAudioCapture:
         self._paused = False
         self._rotate_threads = []
 
-    def wait_rotations(self, timeout=300):
+    def wait_rotations(self, timeout=300, heartbeat=None):
         """等待所有后台段转码结束，供任务停止后的合并步骤使用。"""
         deadline = time.monotonic() + timeout
         for thread in list(self._rotate_threads):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            thread.join(timeout=remaining)
+            while thread.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                if heartbeat:
+                    heartbeat()
+                thread.join(timeout=min(15, remaining))
 
     def _on_chunk(self, _source, data_b64):
         if not data_b64 or self._raw.closed:
@@ -238,14 +269,29 @@ class BrowserAudioCapture:
 
     def start(self):
         self.page.expose_binding(self._binding, self._on_chunk)
-        self.page.evaluate(
-            "(name) => { window.__lrChunk = (data) => window[name](data); }",
-            self._binding,
+        self.page.wait_for_function(
+            "(name) => { window.__lrChunk = (data) => window[name](data); return true; }",
+            arg=self._binding,
+            timeout=10000,
         )
-        info = self.page.evaluate(_START_JS)
+        return self._start_recorder()
+
+    def _start_recorder(self):
+        info = self.page.wait_for_function(_START_JS, timeout=10000).json_value()
         if not info or not info.get("mime"):
             raise RuntimeError("浏览器不支持音频录制（需要 Chromium/Edge）")
         return info
+
+    def wait(self, seconds):
+        # Playwright 同步 API 只在调用期间分发 expose_binding 回调。
+        self.page.wait_for_timeout(seconds * 1000)
+
+    def describe_status(self):
+        try:
+            state = self.page.wait_for_function(_STATUS_JS, timeout=10000).json_value()
+        except Exception as exc:
+            state = {"page": type(exc).__name__}
+        return f"已落盘分片={self._chunks}，浏览器状态={state}"
 
     def pause(self):
         try:
@@ -261,28 +307,21 @@ class BrowserAudioCapture:
         except Exception:
             pass
 
-    def rotate(self, part_path, next_raw_path, on_done):
+    def rotate(self, part_path, next_out_path, next_raw_path, on_done):
         """封存当前段并立刻开始下一段，转码在后台线程进行，不中断直播采集。"""
         if self._done:
             raise RuntimeError("浏览器采集已结束，无法分段")
-        self.page.wait_for_function(_STOP_JS, timeout=10000)
+        self.page.wait_for_function(_STOP_JS, arg=False, timeout=10000)
         old_raw = self.raw_path
         old_started = self._started_at
         self._raw.close()
         self.raw_path = next_raw_path
         self._raw = open(next_raw_path, "wb")
+        self.out_path = next_out_path
         self._started_at = time.monotonic()
         self._chunks = 0
         self.last_chunk_at = time.monotonic()
         self._paused = False
-        if self._binding:
-            self.page.evaluate(
-                "(name) => { window.__lrChunk = (data) => window[name](data); }",
-                self._binding,
-            )
-        info = self.page.evaluate(_START_JS)
-        if not info or not info.get("mime"):
-            raise RuntimeError("分段后重启浏览器采集失败")
 
         def convert():
             try:
@@ -292,18 +331,15 @@ class BrowserAudioCapture:
                     self.ffmpeg_bin, old_raw, part_path,
                     min(14400, max(180, time.monotonic() - old_started)),
                 )
-                on_done(part_path, duration, os.path.getsize(part_path))
+                if on_done(part_path, duration, os.path.getsize(part_path)):
+                    os.remove(old_raw)
             except Exception:
                 logging.exception("浏览器音频分段转码失败：%s", part_path)
-            finally:
-                try:
-                    os.remove(old_raw)
-                except OSError:
-                    pass
 
         thread = threading.Thread(target=convert, name="capture-rotate", daemon=True)
         self._rotate_threads.append(thread)
         thread.start()
+        self._start_recorder()
 
     def poll(self):
         return self._returncode
@@ -324,7 +360,7 @@ class BrowserAudioCapture:
         self._done = True
         started = time.monotonic()
         try:
-            self.page.wait_for_function(_STOP_JS, timeout=10000)
+            self.page.wait_for_function(_STOP_JS, arg=True, timeout=10000)
         except Exception as exc:
             if not allow_error:
                 self._error = f"停止浏览器采集失败: {exc}"

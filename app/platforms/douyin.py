@@ -24,9 +24,11 @@ class DouyinPlatform(BasePlatform):
     def _live_entry_link(self, page):
         """返回主页头部的直播入口链接（排除导航/推荐里的 from_nav），无则 None。"""
         try:
-            links = page.eval_on_selector_all(
-                "a[href*='live.douyin.com']", "els => els.map(e => e.href)"
-            )
+            links = page.wait_for_function(
+                """() => Array.from(document.querySelectorAll("a[href*='live.douyin.com']"),
+                                    element => element.href)""",
+                timeout=10000,
+            ).json_value()
         except Exception:
             return None
         for l in links or []:
@@ -60,31 +62,29 @@ class DouyinPlatform(BasePlatform):
         才判定结束，避免弹幕误伤把正在进行的录制停掉。
         """
         try:
-            state = page.evaluate(
+            state = page.wait_for_function(
                 """() => {
                     const v = document.querySelector('video');
-                    return {
-                        hasVideo: !!v,
-                        playing: !!(v && !v.paused && !v.ended && v.readyState > 2),
-                        body: document.body ? document.body.innerText : ''
-                    };
-                }"""
-            )
+                    const playing = !!(v && !v.paused && !v.ended && v.readyState > 2);
+                    return {playing, body: !playing && document.body ? document.body.innerText : ''};
+                }""",
+                timeout=10000,
+            ).json_value()
         except Exception:
             return True  # 读不到就继续，避免误停
         body = state.get("body") or ""
-        if not any(kw in body for kw in self.LIVE_END_KEYWORDS):
-            return True
-        return not state.get("playing")
+        return state["playing"] or not any(kw in body for kw in self.LIVE_END_KEYWORDS)
 
     def _ensure_playing(self, page):
         """确保直播间视频在播放且声音开启。"""
         try:
-            page.evaluate(
+            page.wait_for_function(
                 """() => {
                     const v = document.querySelector('video');
                     if (v) { v.muted = false; const pr = v.play(); if (pr) pr.catch(()=>{}); }
-                }"""
+                    return true;
+                }""",
+                timeout=10000,
             )
         except Exception:
             pass

@@ -168,6 +168,7 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
     try:
         wav_path = work / "tone.wav"
         out_path = work / "result.m4a"
+        first_part = work / "first.m4a"
         html_path = work / "test.html"
         _make_tone(wav_path, seconds=seconds + 3)
         html_path.write_text(
@@ -178,7 +179,8 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
-                args=["--autoplay-policy=no-user-gesture-required"],
+                executable_path=_system_browser(),
+                args=config.BROWSER_ARGS,
             )
             try:
                 page = browser.new_page()
@@ -195,10 +197,16 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
                         winsound.PlaySound(str(wav_path), winsound.SND_ASYNC | winsound.SND_FILENAME)
                     print("[采集] WASAPI 系统输出回环已启动")
                 else:
-                    capture = BrowserAudioCapture(page, ffmpeg, str(out_path))
+                    capture = BrowserAudioCapture(page, ffmpeg, str(first_part))
                     started = capture.start()
                     print(f"[采集] 启动成功，格式 {started.get('mime')}，音源 {started.get('elements')} 个")
-                time.sleep(seconds)
+                    capture.wait(seconds)
+                    assert capture._chunks > 0, "录制期间没有音频回传"
+                    capture.rotate(str(first_part), str(out_path), str(work / "tail.webm"), lambda *_: True)
+                    capture.wait(seconds)
+                    capture.wait_rotations()
+                if mode == "loopback":
+                    time.sleep(seconds)
                 _, err = capture.communicate()
                 if err:
                     raise AssertionError(err.decode("utf-8", "replace"))
@@ -208,6 +216,9 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
                     import winsound
                     winsound.PlaySound(None, winsound.SND_PURGE)
         info, play = verify_file(ffmpeg, out_path, min_seconds=seconds * 0.6)
+        if mode == "browser":
+            first = probe_audio(ffmpeg, first_part, min_seconds=seconds * 0.6)
+            print(f"[分段] 同一播放器连续产出两段非静音音频，时长 {first['duration']:.2f}s / {info['duration']:.2f}s")
         print(f"[产物] {out_path.name} {out_path.stat().st_size} 字节，"
               f"时长 {info['duration']:.2f}s，平均音量 {info['mean_volume']:.1f}dB")
         print(f"[播放] Chromium 已打开并播放，进度 {play['currentTime']:.2f}s / {play['duration']:.2f}s")
