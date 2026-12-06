@@ -1,6 +1,8 @@
 """录音后处理的有限补偿、执行租约和详情状态。"""
 import logging
+import re
 import sqlite3
+import subprocess
 import threading
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -8,7 +10,7 @@ from pathlib import Path
 import config
 from app import db, executor, knowledge
 from app.recorder import detect_ffmpeg
-from app.recorder.browser import convert_audio
+from app.recorder.browser import audio_duration, convert_audio
 
 BEIJING = timezone(timedelta(hours=8))
 RETRY_DAYS = 3
@@ -237,10 +239,112 @@ def nightly_retries(now=None):
     return count
 
 
+def interrupt_recording(task_id, rec_id, reason):
+    """子进程退出后关闭旧租约，只给存在本地产物的录音排队恢复。"""
+    with db._conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""SELECT * FROM recordings
+                               WHERE task_id=? AND (? IS NULL OR id=?)
+                                 AND status IN ('recording','stopping','saving')
+                               ORDER BY id DESC LIMIT 1""", (task_id, rec_id, rec_id)).fetchone()
+        if row is None:
+            return False
+        rec_id = row["id"]
+        now = db.now_str()
+        conn.execute("""UPDATE processing_attempts SET status='interrupted',ended_at=?,error=?
+                        WHERE recording_id=? AND stage='save' AND status IN ('queued','running')""",
+                     (now, reason, rec_id))
+        conn.execute("""UPDATE recordings SET status='failed',error=?,end_time=COALESCE(end_time,?) WHERE id=?""",
+                     (reason, now, rec_id))
+        if not row["file_path"]:
+            return False
+        files, raw_files = _recovery_files(row["file_path"])
+        if files or raw_files:
+            return db.queue_attempt(conn, rec_id, "save", "watchdog")
+        return False
+
+
+def recover_interrupted_recordings():
+    with db._conn() as conn:
+        rows = conn.execute("SELECT id,task_id FROM recordings WHERE status IN ('recording','stopping','saving')").fetchall()
+    for row in rows:
+        interrupt_recording(row["task_id"], row["id"], "服务中断，录制进程已退出")
+
+
+def _recovery_files(path):
+    root = Path(config.STORAGE_DIR).resolve()
+    base = Path(path).resolve()
+    if base.parent != root:
+        return {}, {}
+    segment = re.compile(re.escape(base.stem) + r"_segment(\d{3,})")
+
+    def collect(directory, suffix):
+        files = {}
+        for candidate in directory.glob(base.stem + "*" + suffix):
+            if candidate.resolve().parent != directory or not audio_exists(candidate):
+                continue
+            match = segment.fullmatch(candidate.stem)
+            if match:
+                files[int(match[1])] = candidate
+            elif candidate.stem == base.stem:
+                files.setdefault(0, candidate)
+        return files
+
+    return collect(root, ".m4a"), collect(root.parent / "capture_raw", ".webm")
+
+
+def _recover_audio(row, ffmpeg, timeout, heartbeat):
+    base = Path(row["file_path"]).resolve()
+    files, raw_files = _recovery_files(base)
+    parts = []
+    consumed = []
+    duration = 0.0
+    for index in sorted(files.keys() | raw_files.keys()):
+        heartbeat()
+        path = files.get(index)
+        try:
+            seconds = audio_duration(ffmpeg, path) if path else 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            seconds = 0
+        raw = raw_files.get(index)
+        if not seconds and raw:
+            path = base if raw.stem == base.stem else base.with_name(raw.stem + ".m4a")
+            try:
+                seconds = convert_audio(ffmpeg, raw, path, timeout, heartbeat)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError, subprocess.SubprocessError):
+                logging.exception("录音 %s 无法恢复第 %s 段", row["id"], index + 1)
+        if seconds > 0:
+            if raw:
+                consumed.append(raw)
+            parts.append((index, path, duration, seconds, path.stat().st_size))
+            duration += seconds
+    if not parts:
+        raise ValueError("无可恢复的有效音频")
+    final_path = parts[0][1]
+    if len(parts) > 1 and final_path == base:
+        index, _, offset, span, size = parts[0]
+        final_path = base.replace(base.with_name(f"{base.stem}_segment{index:03d}.m4a"))
+        parts[0] = (index, final_path, offset, span, size)
+    if len(parts) > 1 or parts[0][0] > 0:
+        for index, path, offset, span, size in parts:
+            db.upsert_part(row["id"], index, str(path), offset, span, size)
+    warning = row["error"]
+    if len(parts) > 1:
+        if executor._merge_parts(row["id"], [{"file_path": p[1]} for p in parts], str(base), ffmpeg, heartbeat):
+            final_path = base
+        else:
+            duration = parts[0][3]
+            warning += "；分段合并失败，已保留可用分段"
+    return str(final_path), duration, consumed, warning
+
+
 def save_retry(stopping=None):
     with db._conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("""SELECT r.* FROM recordings r JOIN processing_attempts a ON a.recording_id=r.id
+        row = conn.execute("""SELECT r.*,a.trigger AS save_trigger FROM recordings r
+                             JOIN processing_attempts a ON a.recording_id=r.id
                              WHERE a.stage='save' AND a.status='queued' AND r.status='failed'
                              ORDER BY a.id LIMIT 1""").fetchone()
         if row is None:
@@ -257,22 +361,33 @@ def save_retry(stopping=None):
 
     raw, path = row["raw_path"], row["file_path"]
     try:
-        if not raw_exists(raw):
-            raise ValueError("原始音频已不可用")
         if not path or not Path(path).resolve().is_relative_to(Path(config.STORAGE_DIR).resolve()):
             raise ValueError("音频保存路径无效")
         ffmpeg = detect_ffmpeg()
         if not ffmpeg:
             raise ValueError("未找到 ffmpeg")
         timeout = min(14400, max(180, (row["duration"] or 0) * 2))
-        duration = convert_audio(ffmpeg, raw, path, timeout, heartbeat)
-        if db.finish_recording(rec_id, path, int(duration), Path(path).stat().st_size, attempt=attempt):
-            try:
-                Path(raw).unlink(missing_ok=True)
-            except OSError:
-                logging.exception("录音 %s 原始分片清理失败", rec_id)
+        warning = ""
+        if row["save_trigger"] == "watchdog":
+            timeout = min(14400, max(timeout, config.PART_SECONDS))
+            path, duration, raw_files, warning = _recover_audio(row, ffmpeg, timeout, heartbeat)
+        else:
+            if not raw_exists(raw):
+                raise ValueError("原始音频已不可用")
+            duration = convert_audio(ffmpeg, raw, path, timeout, heartbeat)
+            raw_files = [Path(raw)]
+        if db.finish_recording(rec_id, path, int(duration), Path(path).stat().st_size, error=warning, attempt=attempt):
+            if row["save_trigger"] == "watchdog":
+                db.queue_part_transcript(rec_id)
+                db.finish_partial_transcript(rec_id)
+            for raw_file in raw_files:
+                try:
+                    raw_file.unlink(missing_ok=True)
+                except OSError:
+                    logging.exception("录音 %s 原始分片清理失败", rec_id)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        db.finish_recording(rec_id, path, row["duration"], row["file_size"], "failed", str(exc), attempt)
+        error = f"{row['error']}；{exc}" if row["save_trigger"] == "watchdog" else str(exc)
+        db.finish_recording(rec_id, path, row["duration"], row["file_size"], "failed", error, attempt)
     return True
 
 

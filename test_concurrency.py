@@ -14,7 +14,7 @@ class ConcurrencyTests(unittest.TestCase):
         self.release = {tid: threading.Event() for tid in (1, 2, 3)}
         self.tasks = [{"id": tid, "platform": "douyin", "anchor_home": ""} for tid in (1, 2, 3)]
 
-        def fake_record(task):
+        def fake_record(task, force_browser, state):
             tid = task["id"]
             entered = self.entered.setdefault(tid, threading.Event())
             released = self.release.setdefault(tid, threading.Event())
@@ -27,7 +27,7 @@ class ConcurrencyTests(unittest.TestCase):
             patch.object(config, "MAX_CONCURRENT_RECORDINGS", 3),
             patch.object(config, "whisper_cpp_model", return_value=None),
             patch.object(executor, "low_memory_slot", self.gate),
-            patch.object(executor, "_do_record", fake_record),
+            patch.object(executor.recording_process, "supervise", fake_record),
         )
         for replacement in replacements:
             replacement.start()

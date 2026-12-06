@@ -787,7 +787,7 @@ async function loadProcessingHistory(r) {
     const detail = await api("recordings/" + r.id);
     if (reading?.id !== r.id) return;
     renderProcessing(detail);
-    const labels = { initial: "初次执行", auto: "自动补偿", manual: "手动重试" };
+    const labels = { initial: "初次执行", auto: "自动补偿", manual: "手动重试", watchdog: "超时恢复" };
     const states = { running: "处理中", queued: "排队中", completed: "完成", failed: "失败", interrupted: "中断" };
     const history = detail.processing_history || [];
     $("#processing-history").hidden = !history.length;

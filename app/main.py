@@ -54,6 +54,7 @@ async def lifespan(app: FastAPI):
     app.state.login_attempts = deque()
     db.init_db()
     knowledge.init()
+    processing.recover_interrupted_recordings()
     reload_jobs()
     reload_cleanup_job()
     scheduler.add_job(processing.nightly_retries, "cron", hour=2, minute=0, id="processing_retries",
@@ -66,8 +67,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        scheduler.shutdown(wait=False)
+        executor.stop_all()
         worker.stop()
-        scheduler.shutdown()
 
 
 app = FastAPI(title="直播录制系统", lifespan=lifespan)

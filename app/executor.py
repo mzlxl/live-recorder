@@ -28,7 +28,7 @@ else:
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 import config
-from app import db
+from app import db, recording_process
 from app.stealth import apply_stealth
 from app.platforms import get_platform
 from app.recorder import current_recorder, detect_ffmpeg
@@ -117,8 +117,9 @@ _capture_policy = {}
 low_memory_slot = _LowMemoryGate()
 recording_requested = threading.Event()
 _running = set()
+_closing = threading.Event()
 last_result = {}
-# task_id -> {"proc": ffmpeg, "paused": bool, "stop": bool, "rec_id": int, "out_path": str}
+# 主进程保存控制状态，子进程保存本次录制的采集器和路径。
 _run_state = {}
 _suspended_pids = set()
 
@@ -239,7 +240,8 @@ def _low_memory_recording_slot():
 
 
 def is_capturing(task_id):
-    return task_id in _run_state
+    state = _run_state.get(task_id)
+    return bool(state and state["rec_id"] is not None)
 
 
 def stopping_recording(task_id):
@@ -273,6 +275,12 @@ def pause_task(task_id):
     s = _run_state.get(task_id)
     if not s or s["paused"] or s["stop"]:
         return False
+    if s.get("remote"):
+        if s["rec_id"] is None:
+            return False
+        s.update(paused=True, paused_wall=time.time())
+        s["command"].value = recording_process.PAUSE
+        return True
     if not _is_custom_capture(s["proc"]):
         try:
             _suspend_process(s["proc"])
@@ -290,6 +298,10 @@ def resume_task(task_id):
     s = _run_state.get(task_id)
     if not s or not s["paused"] or s["stop"]:
         return False
+    if s.get("remote"):
+        s["command"].value = recording_process.RUN
+        s["paused"] = False
+        return True
     if not _is_custom_capture(s["proc"]):
         try:
             _resume_process(s["proc"])
@@ -304,6 +316,12 @@ def stop_task(task_id):
     s = _run_state.get(task_id)
     if not s:
         return False
+    if s.get("remote"):
+        s.update(stop=True, paused=False)
+        s.setdefault("stop_at", time.monotonic() + recording_process.STOP_TIMEOUT)
+        if "command" in s:
+            s["command"].value = recording_process.STOP
+        return True
     s["stop"] = True
     if s["paused"]:  # 暂停中先恢复，否则收不到退出指令
         if not _is_custom_capture(s["proc"]):
@@ -340,6 +358,8 @@ def _reserve(task):
         return "不在扫描时间范围内，跳过"
     task_id = task["id"]
     with _slot_lock:
+        if _closing.is_set():
+            return "服务正在停止"
         if task_id in _running:
             return "该任务已在检查或录制中"
         limit = config.MAX_CONCURRENT_RECORDINGS
@@ -357,19 +377,37 @@ def _record_reserved(task):
     task_id = task["id"]
     try:
         with _low_memory_recording_slot():
-            last_result[task_id] = _do_record(task)
+            with _slot_lock:
+                state = None
+                if not _closing.is_set():
+                    state = {"remote": True, "rec_id": None, "stop": False, "paused": False}
+                    _run_state[task_id] = state
+            if state is not None:
+                last_result[task_id] = recording_process.supervise(task, _capture_policy[task_id], state)
     except Exception as exc:
         logging.getLogger("uvicorn.error").exception("任务 %s 录制异常", task_id)
         last_result[task_id] = f"录制失败：{exc}"
     finally:
         with _slot_lock:
+            _run_state.pop(task_id, None)
             _active_slots -= 1
             if _active_slots == 0:
                 recording_requested.clear()
             _running.discard(task_id)
             _capture_policy.pop(task_id, None)
-        _run_state.pop(task_id, None)
     return last_result.get(task_id, "")
+
+
+def stop_all():
+    _closing.set()
+    for task_id in active_tasks():
+        stop_task(task_id)
+        state = _run_state.get(task_id)
+        if state:
+            state.update(service_stopping=True, stop_at=time.monotonic() + recording_process.EXIT_TIMEOUT)
+    deadline = time.monotonic() + 2 * recording_process.EXIT_TIMEOUT
+    while active_tasks() and time.monotonic() < deadline:
+        time.sleep(.1)
 
 
 def run_recording(task):
@@ -426,6 +464,13 @@ def _rotate_segment(task_id):
             logging.exception("录音 %s 第 %s 段落库失败", rec_id, index + 1)
             return False
 
+    def register_device_segment(path):
+        if path != part_path and os.path.isfile(path):
+            # 合并会覆盖整体音频路径，首段先改用自己的文件，避免恢复时重复拼接。
+            os.replace(path, part_path)
+            path = part_path
+        register(path, elapsed)
+
     if isinstance(proc, BrowserAudioCapture):
         raw_dir = Path(config.STORAGE_DIR).parent / "capture_raw"
         next_raw = str(raw_dir / (Path(next_out).stem + ".webm"))
@@ -443,7 +488,7 @@ def _rotate_segment(task_id):
             proc.communicate(timeout=12)
         except Exception:
             proc.kill()
-        register(old_out, elapsed)
+        register_device_segment(old_out)
         new_capture = LoopbackCapture(ffmpeg_bin, next_out)
         new_capture.start()
         new_proc = new_capture
@@ -462,7 +507,7 @@ def _rotate_segment(task_id):
         except Exception:
             proc.kill()
             proc.wait(timeout=5)
-        register(old_out, elapsed)
+        register_device_segment(old_out)
         new_proc = subprocess.Popen(
             st["recorder"].ffmpeg_cmd(next_out, ffmpeg_bin),
             # stderr 不接管道：长时间录制写满管道缓冲区会让 ffmpeg 阻塞、停止产出音频
@@ -514,7 +559,7 @@ def _build_parts(rec_id, file_path, duration):
         logging.exception("录音 %s 生成分片失败", rec_id)
 
 
-def _merge_parts(rec_id, parts, target, ffmpeg_bin):
+def _merge_parts(rec_id, parts, target, ffmpeg_bin, heartbeat=None):
     """把已分段的文件合并为完整录音，供播放器与历史回听继续使用。
 
     先写临时文件再原子替换：系统音模式下第 0 段就是 target 本身，直接让
@@ -529,17 +574,36 @@ def _merge_parts(rec_id, parts, target, ffmpeg_bin):
             for part in parts:
                 path = str(Path(part["file_path"]).resolve()).replace("\\", "/").replace("'", "'\\''")
                 fh.write("file '" + path + "'\n")
-        result = subprocess.run(
+        with subprocess.Popen(
             [ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0",
              "-i", listing, "-c", "copy", "-movflags", "+faststart", temporary],
-            capture_output=True, timeout=300,
-        )
-        if result.returncode != 0 or not os.path.isfile(temporary) or os.path.getsize(temporary) <= 0:
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        ) as proc:
+            deadline = time.monotonic() + 300
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("音频合并超过处理时限")
+                    if heartbeat:
+                        heartbeat()
+                    try:
+                        _, stderr = proc.communicate(timeout=min(15, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        if proc.returncode != 0 or not os.path.isfile(temporary) or os.path.getsize(temporary) <= 0:
             logging.getLogger("uvicorn.error").warning(
-                "录音 %s 合并分段失败：%s", rec_id, (result.stderr or b"").decode("utf-8", "replace")[-200:])
+                "录音 %s 合并分段失败：%s", rec_id, (stderr or b"").decode("utf-8", "replace")[-200:])
             return False
         os.replace(temporary, target)
         return True
+    except InterruptedError:
+        raise
     except Exception:
         logging.exception("录音 %s 合并分段异常", rec_id)
         return False
@@ -564,7 +628,7 @@ def _ffmpeg_error_hint(stderr_text, recorder):
     return "ffmpeg 未输出音频数据，请检查系统音路由：" + recorder.device_hint
 
 
-def _do_record(task):
+def _do_record(task, report=None):
     task_id = task["id"]
     # 并发槽由 _reserve 决策：已有其他任务在录时必须走浏览器内采集，避免串音
     force_browser = _capture_policy.get(task_id, False)
@@ -578,6 +642,18 @@ def _do_record(task):
     attempt = None
     raw_path = None
     browser = None
+    if report is None:
+        report = lambda phase, rec_id=None: recording_process.RUN
+
+    def sync_command():
+        command = report("recording", rec_id)
+        state = _run_state[task_id]
+        if command == recording_process.STOP:
+            stop_task(task_id)
+        elif command == recording_process.PAUSE and not state["paused"]:
+            pause_task(task_id)
+        elif command == recording_process.RUN and state["paused"]:
+            resume_task(task_id)
 
     try:
         if not ffmpeg_bin:
@@ -626,6 +702,9 @@ def _do_record(task):
             rec_id = db.create_recording(task_id)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = os.path.join(config.STORAGE_DIR, f"task{task_id}_{ts}.m4a")
+            with db._conn() as conn:
+                conn.execute("UPDATE recordings SET file_path=? WHERE id=?", (out_path, rec_id))
+            report("checking", rec_id)
             if system_audio:
                 ffmpeg_proc = subprocess.Popen(
                     recorder.ffmpeg_cmd(out_path, ffmpeg_bin),
@@ -669,6 +748,7 @@ def _do_record(task):
             last_chunk_count = getattr(ffmpeg_proc, "_chunks", None)
             last_chunk_at = time.monotonic()
             while ffmpeg_proc.poll() is None:
+                sync_command()
                 st = _run_state.get(task_id, {})
                 if st.get("stop"):
                     stop_reason = "手动停止"
@@ -740,6 +820,7 @@ def _do_record(task):
                 # 分段等待，让暂停/恢复/停止请求及时生效
                 deadline = time.monotonic() + config.POLL_INTERVAL
                 while time.monotonic() < deadline:
+                    sync_command()
                     st = _run_state.get(task_id, {})
                     if st.get("stop") or st.get("sync_capture"):
                         break
@@ -766,6 +847,7 @@ def _do_record(task):
 
             # 6) 优雅停止：Windows 下 terminate() 是硬杀，MP4 来不及写 moov 头会变空文件
             _run_state[task_id]["stop"] = True
+            report("stopping", rec_id)
             saving_started = time.monotonic()
             with db._conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -775,8 +857,10 @@ def _do_record(task):
             def saving():
                 with db._conn() as conn:
                     conn.execute("UPDATE recordings SET status='saving' WHERE id=? AND status='stopping'", (rec_id,))
+                report("saving", rec_id)
 
             def heartbeat():
+                report("saving", rec_id)
                 if not db.heartbeat(attempt):
                     raise InterruptedError("保存尝试已失效")
 
@@ -848,6 +932,7 @@ def _do_record(task):
             if tail_error and not saved_parts:
                 db.finish_recording(rec_id, out_path, duration, size, status="failed",
                                     error=tail_error, attempt=attempt)
+                report("closing", rec_id)
                 browser.close()
                 return "录制失败：" + tail_error
             if tail_error:
@@ -867,7 +952,7 @@ def _do_record(task):
                     p for p in db.list_parts(rec_id)
                     if p.get("ready") and (p.get("file_size") or 0) > 1024 and os.path.isfile(p["file_path"])
                 ]
-                if _merge_parts(rec_id, parts, base_out_path, ffmpeg_bin):
+                if _merge_parts(rec_id, parts, base_out_path, ffmpeg_bin, heartbeat):
                     final_path, final_size = base_out_path, os.path.getsize(base_out_path)
                     duration = int(sum(float(p["duration"]) for p in parts))
                     if len(parts) < live_state["segment_index"] + 1 and not save_warning:
@@ -880,6 +965,7 @@ def _do_record(task):
                     save_warning = f"{save_warning}；{merge_warning}" if save_warning else merge_warning
             if db.finish_recording(rec_id, final_path, duration, final_size, status="completed",
                                    error=save_warning, attempt=attempt):
+                report("saving", rec_id)
                 if segmented:
                     db.queue_part_transcript(rec_id)
                     db.finish_partial_transcript(rec_id)
@@ -892,6 +978,7 @@ def _do_record(task):
                     except OSError:
                         logging.exception("录音 %s 原始分片清理失败", rec_id)
             logging.getLogger("uvicorn.error").info("录音 %s 保存总耗时 %.2fs", rec_id, time.monotonic() - saving_started)
+            report("closing", rec_id)
             try:
                 browser.close()
             except Exception:
@@ -903,6 +990,7 @@ def _do_record(task):
         logging.getLogger("uvicorn.error").exception("任务 %s 录制异常（录音 %s）", task_id, rec_id)
         # 异常路径必须关闭浏览器，否则 Chrome 进程泄漏（EPIPE/TargetClosedError 尤其常见）
         if browser is not None:
+            report("closing", rec_id)
             try:
                 if browser.is_connected():
                     browser.close()
