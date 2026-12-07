@@ -23,16 +23,38 @@ _START_JS = """() => {
     if (!AudioCtx || !window.MediaRecorder) throw new Error('当前浏览器不支持 Web Audio / MediaRecorder');
     const ctx = new AudioCtx();
     const dest = ctx.createMediaStreamDestination();
+    const input = ctx.createGain();
+    const channels = ctx.createChannelSplitter(2);
+    input.connect(dest);
+    input.connect(channels);
+    const meters = [0, 1].map(channel => {
+        const meter = ctx.createAnalyser();
+        meter.fftSize = 16384;
+        channels.connect(meter, channel);
+        return meter;
+    });
+    const samples = new Float32Array(meters[0].fftSize);
+    let hasSound = false;
+    let lastSoundAt = performance.now();
+    let resuming = false;
+    const resumeContext = () => {
+        if (ctx.state !== 'suspended' || resuming) return;
+        resuming = true;
+        ctx.resume().catch(() => {}).finally(() => { resuming = false; });
+    };
     const connected = new WeakMap();
     const elementSources = new WeakMap();
     let count = 0;
+    let connectionErrors = 0;
     const connect = (el) => {
-        const stream = el.srcObject;
-        const track = stream?.getAudioTracks?.()[0];
+        const tracks = el.srcObject?.getAudioTracks?.() || [];
+        const track = tracks.find(t => t.readyState === 'live' && t.enabled && !t.muted)
+                   || tracks.find(t => t.readyState === 'live');
         const previous = connected.get(el);
-        if (previous && previous.track === track) return;
         try {
-            el.muted = false;
+            if (el.muted) el.muted = false;
+            if (el.volume === 0) el.volume = 1;
+            if (previous && previous.track === track) return;
             el.volume = 1;
             // 同一个元素只允许创建一次 MediaElementSource，切回普通 src 时重用它。
             let src = track ? ctx.createMediaStreamSource(new MediaStream([track])) : elementSources.get(el);
@@ -40,12 +62,12 @@ _START_JS = """() => {
                 src = ctx.createMediaElementSource(el);
                 elementSources.set(el, src);
             }
-            if (previous) previous.src.disconnect();
-            src.connect(dest);
+            src.connect(input);
             if (!track) src.connect(ctx.destination);
+            if (previous) previous.src.disconnect();
             connected.set(el, {src, track});
             count++;
-        } catch (e) {}
+        } catch (e) { connectionErrors++; }
     };
     document.querySelectorAll('video,audio').forEach(connect);
     const observer = new MutationObserver((records) => {
@@ -75,11 +97,29 @@ _START_JS = """() => {
         };
         reader.readAsDataURL(data);
     });
-    const scan = setInterval(() => document.querySelectorAll('video,audio').forEach(connect), 1200);
+    const scan = setInterval(() => {
+        document.querySelectorAll('video,audio').forEach(connect);
+        resumeContext();
+    }, 1200);
+    const monitor = setInterval(() => {
+        if (capture.rec?.state !== 'recording' || ctx.state !== 'running') return;
+        // 分别检查两个声道，避免下混时相反相位互相抵消。
+        const audible = meters.some(meter => {
+            meter.getFloatTimeDomainData(samples);
+            return samples.some(value => Math.abs(value) > 0.000032);
+        });
+        if (audible) {
+            hasSound = true;
+            lastSoundAt = performance.now();
+        }
+    }, 250);
     const capture = {
-        ctx, observer, scan,
+        ctx, observer, scan, monitor, resumeContext,
+        resetSilence: () => { lastSoundAt = performance.now(); },
+        signal: () => ({hasSound, silentSeconds: Math.floor((performance.now() - lastSoundAt) / 1000)}),
         drained: () => pending,
         errors: () => chunkErrors,
+        connectionErrors: () => connectionErrors,
         elements: () => count,
         start() {
             if (!this.rec || this.rec.state === 'inactive') {
@@ -93,7 +133,7 @@ _START_JS = """() => {
                 this.flushed = false;
                 this.rec.start(1000);
             }
-            if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+            resumeContext();
             if (!this.rec.mimeType) throw new Error('浏览器不支持音频录制（需要 Chromium/Edge）');
             return true;
         },
@@ -113,7 +153,8 @@ _RESUME_JS = """() => {
     const c = window.__lrCapture;
     if (!c) return false;
     if (c.rec.state === 'paused') c.rec.resume();
-    if (c.ctx.state === 'suspended') c.ctx.resume();
+    c.resetSilence();
+    c.resumeContext();
     return c.rec.state;
 }"""
 
@@ -140,6 +181,7 @@ _STOP_JS = """(finalize) => {
     if (!c.finalizing) {
         c.finalizing = c.stopping.finally(() => {
             clearInterval(c.scan);
+            clearInterval(c.monitor);
             c.observer.disconnect();
             window.__lrCapture = null;
             // 只等待录音分片回传。音频设备的关闭由浏览器异步完成。
@@ -153,11 +195,15 @@ _STOP_JS = """(finalize) => {
 _STATUS_JS = """() => {
     const c = window.__lrCapture;
     const media = [...document.querySelectorAll('video,audio')];
+    const tracks = media.flatMap(m => m.srcObject?.getAudioTracks?.() || []);
     return {
+        ...c?.signal(),
         context: c?.ctx.state ?? 'missing', recorder: c?.rec?.state ?? 'missing',
         connected: c?.elements() ?? 0, media: media.length,
         playing: media.filter(m => !m.paused && !m.ended && m.readyState >= 2).length,
-        deliveryErrors: c?.errors() ?? 0,
+        enabledUnmutedTracks: tracks.filter(t => t.readyState === 'live' && t.enabled && !t.muted).length,
+        streamTracks: tracks.length, deliveryErrors: c?.errors() ?? 0,
+        connectionErrors: c?.connectionErrors() ?? 0,
     };
 }"""
 
@@ -191,7 +237,7 @@ def convert_audio(ffmpeg_bin, raw_path, out_path, timeout, heartbeat=None):
         peak = re.search(r"max_volume: ([-.0-9]+) dB", stderr)
         if peak and float(peak[1]) <= -90:
             raise ValueError(SILENT_AUDIO + "，请检查直播间声音或配置系统音频设备")
-        duration = audio_duration(ffmpeg_bin, temporary)
+        duration = audio_duration(ffmpeg_bin, temporary, heartbeat)
         if heartbeat:
             heartbeat()
         os.replace(temporary, out_path)
@@ -201,9 +247,18 @@ def convert_audio(ffmpeg_bin, raw_path, out_path, timeout, heartbeat=None):
             os.remove(temporary)
 
 
-def audio_duration(ffmpeg_bin, path):
-    metadata = subprocess.run([ffmpeg_bin, "-hide_banner", "-i", path],
-                              capture_output=True, text=True, errors="replace", timeout=15)
+def audio_duration(ffmpeg_bin, path, heartbeat=None):
+    command = [ffmpeg_bin, "-hide_banner", "-i", path]
+    for attempt in range(2):
+        if heartbeat:
+            heartbeat()
+        try:
+            metadata = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=15)
+            break
+        except subprocess.TimeoutExpired:
+            if attempt:
+                raise
+            logging.getLogger("uvicorn.error").warning("音频时长探测超时，重试同一文件：%s", path)
     clock = re.search(r"Duration: (\d+):(\d+):([\d.]+)", metadata.stderr)
     if not clock or "Audio:" not in metadata.stderr or not os.path.getsize(path):
         raise ValueError("文件缺少可读取的音频时长或音轨")
@@ -306,12 +361,14 @@ class BrowserAudioCapture:
         # Playwright 同步 API 只在调用期间分发 expose_binding 回调。
         self.page.wait_for_timeout(seconds * 1000)
 
-    def describe_status(self):
+    def signal_status(self):
         try:
-            state = self.page.wait_for_function(_STATUS_JS, timeout=10000).json_value()
+            return self.page.wait_for_function(_STATUS_JS, timeout=10000).json_value()
         except Exception as exc:
-            state = {"page": str(exc).split("\n", 1)[0]}
-        return f"已落盘分片={self._chunks}，浏览器状态={state}"
+            return {"page": str(exc).split("\n", 1)[0]}
+
+    def describe_status(self):
+        return f"已落盘分片={self._chunks}，浏览器状态={self.signal_status()}"
 
     def pause(self):
         try:

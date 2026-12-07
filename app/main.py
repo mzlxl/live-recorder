@@ -7,15 +7,16 @@ import re
 import secrets
 import sqlite3
 import time
+from bisect import bisect_right
 from collections import deque
 from datetime import date
 from urllib.parse import urlsplit, quote
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, PositiveInt, field_validator
 
@@ -555,19 +556,50 @@ async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
                              headers={"X-Accel-Buffering": "no"})
 
 
-@app.get("/api/recordings/{rec_id}/transcript")
-def api_transcript(rec_id: int):
+def transcript_result(rec_id):
     rec = db.get_recording(rec_id)
     if not rec:
         raise HTTPException(404, "录音不存在")
     result = db.get_transcript(rec_id)
     if db.is_short_recording(rec) and result["status"] != "completed":
         result.update(status="skipped", error="", paragraphs=None)
-    result["paragraphs"] = json.loads(result["paragraphs"] or "[]")
-    for group in result["paragraphs"]:
+    return result
+
+
+@app.get("/api/recordings/{rec_id}/transcript")
+def api_transcript(rec_id: int, page: Annotated[int | None, Query(ge=1)] = None,
+                   page_size: Annotated[int, Query(ge=1, le=100)] = 30,
+                   at: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None):
+    result = transcript_result(rec_id)
+    paginated = page is not None or at is not None
+    groups = json.loads(result["paragraphs"] or "[]") if not paginated or result["status"] == "completed" else []
+    if paginated:
+        groups = [group for group in groups if group]
+        total = len(groups)
+        pages = max(1, (total + page_size - 1) // page_size)
+        if at is not None:
+            index = max(0, bisect_right(groups, at, key=lambda group: float(group[0]["start"])) - 1)
+            page = index // page_size + 1
+        page = min(page or 1, pages)
+        result["pagination"] = {"page": page, "pages": pages, "total": total,
+                                "sentences": sum(map(len, groups))}
+        start = (page - 1) * page_size
+        groups = groups[start:start + page_size]
+    result["paragraphs"] = groups
+    for group in groups:
         for sentence in group:
             sentence["text"] = transcription.simplified_text(sentence["text"])
     return result
+
+
+@app.get("/api/recordings/{rec_id}/transcript/text", response_class=PlainTextResponse)
+def api_transcript_text(rec_id: int):
+    result = transcript_result(rec_id)
+    if result["status"] != "completed":
+        raise HTTPException(409, "文稿尚未完成")
+    groups = json.loads(result["paragraphs"] or "[]")
+    return "\n\n".join(" ".join(transcription.simplified_text(line["text"]) for line in group)
+                       for group in groups if group)
 
 
 @app.post("/api/recordings/{rec_id}/transcript")

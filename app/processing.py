@@ -311,7 +311,9 @@ def _recover_audio(row, ffmpeg, timeout, heartbeat):
         heartbeat()
         path = files.get(index)
         try:
-            seconds = audio_duration(ffmpeg, path) if path else 0
+            seconds = audio_duration(ffmpeg, path, heartbeat) if path else 0
+        except InterruptedError:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError):
             seconds = 0
         raw = raw_files.get(index)

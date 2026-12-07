@@ -364,11 +364,11 @@
                 width="460"
                 height="30"
                 role="img"
-                aria-label="已识别语句在录音中的分布"
+                aria-label="本页语句在录音中的分布"
                 hidden
               ></canvas>
             </div>
-            <audio preload="metadata" id="player"></audio>
+            <audio preload="none" id="player"></audio>
             <div class="transport">
               <button type="button" id="play-audio" aria-label="播放录音">
                 <i data-icon="play"></i>
@@ -416,6 +416,11 @@
             <div id="transcript-status" role="status"></div>
             <progress id="asr-progress" aria-label="正在识别语音" hidden></progress>
             <div id="transcript-body"></div>
+            <nav id="transcript-pagination" class="pagination" aria-label="文稿分页" hidden>
+              <button id="transcript-prev" type="button">上一页</button>
+              <span id="transcript-page" aria-live="polite"></span>
+              <button id="transcript-next" type="button">下一页</button>
+            </nav>
           </section>
         </div>
       </div>
@@ -424,6 +429,6 @@
     <script src="controls.js?v=workspace-cleanup"></script>
     <script src="library.js?v=recording-pagination"></script>
     <script src="knowledge.js?v=markdown"></script>
-    <script src="app.js?v=recording-watchdog"></script>
+    <script src="app.js?v=transcript-pagination"></script>
   </body>
 </html>

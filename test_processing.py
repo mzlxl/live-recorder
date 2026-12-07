@@ -158,7 +158,20 @@ class ProcessingTests(unittest.TestCase):
         db.finish_recording(rec_id, str(target), 2, 0, "failed", "验收失败")
         self.assertTrue(processing.retry(rec_id, "save"))
         self.assertFalse(processing.retry(rec_id, "save"))
-        self.assertTrue(processing.save_retry())
+        run = subprocess.run
+        probes = []
+
+        def probe_timeout_once(cmd, **kwargs):
+            if cmd[:3] == [ffmpeg, "-hide_banner", "-i"]:
+                probes.append(Path(cmd[3]))
+                if len(probes) == 1:
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return run(cmd, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=probe_timeout_once):
+            self.assertTrue(processing.save_retry())
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[0], probes[1])
         self.assertEqual(db.get_recording(rec_id)["status"], "completed")
         self.assertEqual(db.get_transcript(rec_id)["status"], "unavailable")
         self.assertFalse(source.exists())

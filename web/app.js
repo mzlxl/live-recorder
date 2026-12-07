@@ -683,19 +683,30 @@ $("#confirm-dialog").onclose = async () => {
 };
 let sentenceButtons = [];
 let highlighted;
-let manuscript = "";
 let referenceTime = null;
+let pendingSeek = null;
+let seekPreview = null;
+let transcriptPage = 1;
+let transcriptPages = 1;
+const transcriptCache = new Map();
 
-function clearReader() {
-  referenceTime = null;
-  reading = null;
-  readerState = null;
-  sentenceEnd = null;
+function releaseAudio() {
   if (audio.hasAttribute("src")) {
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
   }
+}
+function clearReader() {
+  referenceTime = null;
+  pendingSeek = null;
+  seekPreview = null;
+  reading = null;
+  readerState = null;
+  sentenceEnd = null;
+  transcriptPage = transcriptPages = 1;
+  transcriptCache.clear();
+  releaseAudio();
   $("#reader-content").hidden = true;
 }
 function renderFileActions(r) {
@@ -724,20 +735,21 @@ function openReader(r, inline = false, start = null) {
   $("#speech-map").hidden = true;
   sentenceButtons = [];
   highlighted = null;
-  manuscript = "";
   $("#reader-tools").hidden = true;
+  $("#transcript-pagination").hidden = true;
   $("#asr-progress").hidden = true;
   $("#sentence-view").setAttribute("aria-pressed", "false");
   $("#transcript-body").classList.remove("sentences");
   reading = r;
   referenceTime = start;
+  pendingSeek = start;
   readerState = null;
   $("#reader-title").textContent = r.task_name || "任务 #" + r.task_id;
   renderRecordMeta(r);
   renderProcessing(r);
   loadProcessingHistory(r);
   $("#audio-panel").hidden = !r.file_url;
-  if (r.file_url) audio.src = r.file_url;
+  syncTransport();
   renderFileActions(r);
   $("#transcript-status").textContent =
     r.status === "recording"
@@ -813,26 +825,32 @@ function renderRecordMeta(r, transcript = r) {
   $("#record-meta").innerHTML = recordMetaLines(r, transcript, true);
 }
 let pendingTranscript = null;
-async function loadTranscript() {
+async function loadTranscript(page = transcriptPage) {
   const rec = reading;
   if (!rec || (rec.status !== "completed" && !isTranscriptOnly(rec)) || pendingTranscript === rec)
     return;
   pendingTranscript = rec;
+  $("#transcript-prev").disabled = $("#transcript-next").disabled = true;
   try {
-    const data = await api("recordings/" + rec.id + "/transcript");
+    const target = referenceTime;
+    const query = new URLSearchParams({ page });
+    if (target !== null) query.set("at", target);
+    const data = (target === null && transcriptCache.get(page)) ||
+      await api("recordings/" + rec.id + "/transcript?" + query);
     if (reading !== rec) return;
     renderRecordMeta(rec, data);
     const groups = data.paragraphs;
     const label = transcriptStates[data.status];
     readerState = data.status;
+    const pagination = data.pagination;
     $("#transcript-status").textContent =
       data.status === "completed"
         ? groups.length
           ? label +
             " · " +
-            groups.length +
+            pagination.total +
             " 段 · " +
-            groups.reduce((n, g) => n + g.length, 0) +
+            pagination.sentences +
             " 句"
           : "转写完成，未识别到语音。"
         : data.status === "failed"
@@ -849,9 +867,15 @@ async function loadTranscript() {
       progress.value = Math.min(data.processed, rec.duration);
     } else progress.removeAttribute("value");
     if (data.status === "completed") {
+      transcriptPage = pagination.page;
+      transcriptPages = pagination.pages;
+      transcriptCache.delete(transcriptPage);
+      transcriptCache.set(transcriptPage, data);
+      if (transcriptCache.size > 3) transcriptCache.delete(transcriptCache.keys().next().value);
+      $("#transcript-pagination").hidden = transcriptPages <= 1;
+      $("#transcript-page").textContent = `第 ${transcriptPage} / ${transcriptPages} 页`;
       $("#reader-tools").hidden = !groups.length;
       $("#sentence-view").hidden = !rec.file_url;
-      manuscript = groups.map((group) => group.map((line) => line.text).join(" ")).join("\n\n");
       $("#transcript-body").innerHTML = groups
         .map((group) => {
           const lines = group
@@ -865,10 +889,11 @@ async function loadTranscript() {
         })
         .join("");
       sentenceButtons = Array.from($("#transcript-body").querySelectorAll(".sentence"));
-      if (referenceTime !== null) {
+      if (target !== null) {
         const passage = [...$("#transcript-body").querySelectorAll(".passage")].reverse()
-          .find((item) => Number(item.dataset.start) <= referenceTime);
+          .find((item) => Number(item.dataset.start) <= target);
         passage?.scrollIntoView({ block: "nearest" });
+        referenceTime = null;
       }
       const map = $("#speech-map");
       const ctx = map.getContext("2d");
@@ -889,6 +914,8 @@ async function loadTranscript() {
         map.hidden = false;
       }
     } else {
+      transcriptCache.clear();
+      $("#transcript-pagination").hidden = true;
       $("#transcript-body").innerHTML =
         data.status === "unavailable" && rec.file_exists
           ? action("retry", "生成文稿", rec.id)
@@ -901,8 +928,14 @@ async function loadTranscript() {
     }
   } finally {
     if (pendingTranscript === rec) pendingTranscript = null;
+    if (reading === rec) {
+      $("#transcript-prev").disabled = transcriptPage <= 1;
+      $("#transcript-next").disabled = transcriptPage >= transcriptPages;
+    }
   }
 }
+$("#transcript-prev").onclick = () => loadTranscript(transcriptPage - 1);
+$("#transcript-next").onclick = () => loadTranscript(transcriptPage + 1);
 function sentenceMode(enabled) {
   $("#transcript-body").classList.toggle("sentences", enabled);
   $("#sentence-view").setAttribute("aria-pressed", String(enabled));
@@ -912,35 +945,56 @@ function sentenceMode(enabled) {
 $("#sentence-view").onclick = () => sentenceMode(true);
 $("#paragraph-view").onclick = () => sentenceMode(false);
 $("#copy-text").onclick = async () => {
+  const rec = reading;
+  if (!rec) return;
+  const button = $("#copy-text");
+  button.disabled = true;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(manuscript);
+    const text = fetch(`/api/recordings/${rec.id}/transcript/text`).then((response) => {
+      if (response.status === 401) location.replace("/login");
+      if (!response.ok) throw new Error("读取全文失败");
+      return response.text();
+    });
+    if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then(
+        (content) => new Blob([content], { type: "text/plain" }),
+      ) })]);
     } else {
-      const field = document.createElement("textarea");
-      field.value = manuscript;
-      $("#reader-content").append(field);
-      field.select();
-      const copied = document.execCommand("copy");
-      field.remove();
-      $("#copy-text").focus();
-      if (!copied) throw new Error();
+      const manuscript = await text;
+      if (reading !== rec) return;
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(manuscript);
+      } else {
+        const field = document.createElement("textarea");
+        field.value = manuscript;
+        $("#reader-content").append(field);
+        field.select();
+        const copied = document.execCommand("copy");
+        field.remove();
+        button.focus();
+        if (!copied) throw new Error();
+      }
     }
-    $("#transcript-status").textContent = "全文已复制";
+    if (reading === rec) $("#transcript-status").textContent = "全文已复制";
   } catch {
-    $("#transcript-status").textContent = "无法访问剪贴板，请选择文稿后复制。";
+    if (reading === rec) $("#transcript-status").textContent = "复制全文失败，请重试。";
+  } finally {
+    button.disabled = false;
   }
 };
 const rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 function syncTransport() {
-  const total = Number.isFinite(audio.duration) ? audio.duration : 0;
+  const loaded = audio.hasAttribute("src") && Number.isFinite(audio.duration);
+  const total = loaded ? audio.duration : (reading?.file_url ? reading.duration || 0 : 0);
+  const position = Math.min(total, seekPreview ?? pendingSeek ?? (loaded ? audio.currentTime : 0));
   const track = $("#play-position");
   track.disabled = !total;
   track.max = total;
-  track.value = audio.currentTime || 0;
-  track.style.setProperty("--fill", (total ? (100 * audio.currentTime) / total : 0) + "%");
-  track.setAttribute("aria-valuetext", duration(audio.currentTime) + " / " + duration(total));
+  track.value = position;
+  track.style.setProperty("--fill", (total ? (100 * position) / total : 0) + "%");
+  track.setAttribute("aria-valuetext", duration(position) + " / " + duration(total));
   $("#play-duration").textContent = duration(total);
-  $("#play-time").textContent = duration(audio.currentTime);
+  $("#play-time").textContent = duration(position);
 }
 function syncPlayButton() {
   const button = $("#play-audio");
@@ -949,17 +1003,35 @@ function syncPlayButton() {
 }
 $("#play-audio").onclick = async () => {
   sentenceEnd = null;
-  if (!audio.paused) return audio.pause();
+  if (!audio.paused) {
+    pendingSeek = audio.currentTime;
+    releaseAudio();
+    return;
+  }
   try {
-    await audio.play();
+    await playAudio();
   } catch {
     $("#transcript-status").textContent = "播放失败，请检查音频文件是否可用。";
   }
 };
-$("#play-position").oninput = (event) => {
-  sentenceEnd = null;
-  audio.currentTime = Number(event.target.value);
+function seekAudio(position) {
+  if (audio.readyState && audio.hasAttribute("src")) audio.currentTime = position;
+  else pendingSeek = position;
   syncTransport();
+}
+async function playAudio(position = null) {
+  if (!reading?.file_url) return;
+  if (position !== null) seekAudio(position);
+  if (!audio.hasAttribute("src")) audio.src = reading.file_url;
+  await audio.play();
+}
+$("#play-position").oninput = (event) => {
+  seekPreview = Number(event.target.value);
+  syncTransport();
+};
+$("#play-position").onchange = (event) => {
+  seekPreview = sentenceEnd = null;
+  seekAudio(Number(event.target.value));
 };
 $("#mute").onclick = () => {
   if (!audio.volume) {
@@ -990,7 +1062,10 @@ setChoices(
   1,
 );
 audio.addEventListener("loadedmetadata", () => {
-  if (referenceTime !== null) audio.currentTime = Math.min(referenceTime, audio.duration);
+  if (pendingSeek !== null) {
+    audio.currentTime = Math.min(pendingSeek, audio.duration);
+    pendingSeek = null;
+  }
 });
 for (const event of ["loadedmetadata", "durationchange", "emptied", "timeupdate"])
   audio.addEventListener(event, syncTransport);
@@ -1116,9 +1191,8 @@ document.addEventListener("click", async (event) => {
     sentenceEnd = $("#transcript-body").classList.contains("sentences")
       ? Number(b.dataset.end)
       : null;
-    audio.currentTime = Number(b.dataset.start);
     try {
-      await audio.play();
+      await playAudio(Number(b.dataset.start));
     } catch (e) {
       $("#transcript-status").textContent = "播放失败 · " + e.message;
     }

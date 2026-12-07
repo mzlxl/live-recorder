@@ -22,6 +22,8 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import quote
 
 import config
@@ -159,6 +161,32 @@ def verify_file(ffmpeg, path, min_seconds=1.0):
     return info, play
 
 
+def verify_initial_silence(work, port):
+    from app import db, executor
+
+    with wave.open(str(work / "silence.wav"), "wb") as silence:
+        silence.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))
+        silence.writeframes(bytes(16000))
+    (work / "silence.html").write_text('<audio src="/silence.wav" autoplay loop></audio>', encoding="utf-8")
+    storage = work / "isolated" / "recordings"
+    storage.mkdir(parents=True)
+    room = SimpleNamespace(is_live=lambda page: True, enter_live=lambda page: page.url,
+                           live_still_on=lambda page: True)
+    with patch.object(db, "DB_PATH", str(storage.parent / "test.db")), \
+         patch.multiple(config, STORAGE_DIR=str(storage), HEADLESS=True, BROWSER_EXECUTABLE=_system_browser(),
+                        AUDIO_STALL_TIMEOUT=3, POLL_INTERVAL=1, MAX_RECORD_DURATION=9), \
+         patch.object(executor, "get_platform", return_value=room), patch.dict(executor._run_state, clear=True):
+        db.init_db()
+        task_id = db.create_task("静音自检", f"http://127.0.0.1:{port}/silence.html")
+        with patch.dict(executor._capture_policy, {task_id: True}):
+            result = executor._do_record(db.get_task(task_id))
+        row, = db.list_recordings(task_id=task_id)
+        assert row["status"] == "failed" and 3 <= row["duration"] < 9, row
+        assert "未采集到声音" in result and "全程静音" in row["error"], result
+        assert Path(row["raw_path"]).stat().st_size > 0, "静音 WebM 应保留"
+    print(f"[静音检测] 分片持续回传，{row['duration']} 秒内识别初始静音并保留原件")
+
+
 def self_test(ffmpeg, seconds=5, mode="browser"):
     if mode == "loopback" and platform.system() != "Windows":
         raise AssertionError("WASAPI 回环自检仅支持 Windows")
@@ -169,6 +197,7 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
         wav_path = work / "tone.wav"
         out_path = work / "result.m4a"
         first_part = work / "first.m4a"
+        stream_part = work / "stream.m4a"
         html_path = work / "test.html"
         _make_tone(wav_path, seconds=seconds + 3)
         html_path.write_text(
@@ -200,25 +229,40 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
                     capture = BrowserAudioCapture(page, ffmpeg, str(first_part))
                     capture.start()
                     print("[采集] 浏览器采集已启动")
+                    page.evaluate("() => { document.querySelector('audio').volume = 0; }")
+                    page.wait_for_function("() => document.querySelector('audio').volume > 0", timeout=5000)
                     capture.wait(seconds)
                     assert capture._chunks > 0, "录制期间没有音频回传"
+                    assert capture.signal_status()["hasSound"], "音量恢复后未检测到声音"
+                    capture.pause()
+                    capture.wait(1)
+                    capture.resume()
+                    assert capture.signal_status()["silentSeconds"] == 0, "继续录制时没有重置静音计时"
                     page.evaluate("""() => {
                         const a = document.querySelector('audio');
                         const ctx = new AudioContext();
-                        const source = ctx.createOscillator();
-                        const dest = ctx.createMediaStreamDestination();
-                        source.connect(dest);
-                        source.start();
-                        window.testStreamSource = source;
-                        a.srcObject = dest.stream;
+                        const tones = [440, 660].map(freq => {
+                            const source = ctx.createOscillator();
+                            const dest = ctx.createMediaStreamDestination();
+                            source.frequency.value = freq;
+                            source.connect(dest);
+                            source.start();
+                            return {source, track: dest.stream.getAudioTracks()[0]};
+                        });
+                        window.testStreamTones = tones;
+                        a.srcObject = new MediaStream(tones.map(tone => tone.track));
                     }""")
                     page.wait_for_function("() => window.__lrCapture.elements() >= 2", timeout=5000)
+                    page.evaluate("() => { document.querySelector('audio').srcObject.getAudioTracks()[0].enabled = false; }")
+                    page.wait_for_function("() => window.__lrCapture.elements() >= 3", timeout=5000)
+                    capture.rotate(str(first_part), str(stream_part), str(work / "stream.webm"), lambda *_: True)
+                    capture.wait(seconds)
+                    capture.rotate(str(stream_part), str(out_path), str(work / "tail.webm"), lambda *_: True)
                     page.evaluate("""() => {
-                        window.testStreamSource.stop();
+                        window.testStreamTones.forEach(tone => tone.source.stop());
                         document.querySelector('audio').srcObject = null;
                     }""")
-                    page.wait_for_function("() => window.__lrCapture.elements() >= 3", timeout=5000)
-                    capture.rotate(str(first_part), str(out_path), str(work / "tail.webm"), lambda *_: True)
+                    page.wait_for_function("() => window.__lrCapture.elements() >= 4", timeout=5000)
                     capture.wait(seconds)
                     capture.wait_rotations()
                 if mode == "loopback":
@@ -234,7 +278,10 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
         info, play = verify_file(ffmpeg, out_path, min_seconds=seconds * 0.6)
         if mode == "browser":
             first = probe_audio(ffmpeg, first_part, min_seconds=seconds * 0.6)
-            print(f"[分段] 播放器切换音源后，两段音频均有声音，时长 {first['duration']:.2f}s / {info['duration']:.2f}s")
+            stream = probe_audio(ffmpeg, stream_part, min_seconds=seconds * 0.6)
+            print(f"[分段] 音量复位、备用音轨和切回普通音源的产物均有声，"
+                  f"时长 {first['duration']:.2f}s / {stream['duration']:.2f}s / {info['duration']:.2f}s")
+            verify_initial_silence(work, port)
         print(f"[产物] {out_path.name} {out_path.stat().st_size} 字节，"
               f"时长 {info['duration']:.2f}s，平均音量 {info['mean_volume']:.1f}dB")
         print(f"[播放] Chromium 已打开并播放，进度 {play['currentTime']:.2f}s / {play['duration']:.2f}s")

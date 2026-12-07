@@ -748,6 +748,7 @@ def _do_record(task, report=None):
             end_votes = 0
             last_chunk_count = getattr(ffmpeg_proc, "_chunks", None)
             last_chunk_at = time.monotonic()
+            signal_warning = ""
             while ffmpeg_proc.poll() is None:
                 sync_command()
                 st = _run_state.get(task_id, {})
@@ -806,6 +807,26 @@ def _do_record(task, report=None):
                             "录音 %s %s：%s", rec_id, stop_reason, capture.describe_status())
                         capture_failed = True
                         break
+                    if not st.get("paused"):
+                        signal = capture.signal_status()
+                        if "silentSeconds" in signal:
+                            silent_seconds = signal["silentSeconds"]
+                            heard = signal["hasSound"]
+                            warning = ""
+                            if silent_seconds >= min(30, config.AUDIO_STALL_TIMEOUT):
+                                warning = "录制中持续无声" if heard else "录制开始后尚未采集到声音"
+                            if warning != signal_warning:
+                                signal_warning = warning
+                                with db._conn() as conn:
+                                    conn.execute("UPDATE recordings SET error=? WHERE id=? AND status='recording'",
+                                                 (warning, rec_id))
+                                logging.getLogger("uvicorn.error").log(
+                                    logging.WARNING if warning else logging.INFO,
+                                    "录音 %s %s：%s", rec_id, warning or "声音已恢复", signal)
+                            if not heard and silent_seconds >= config.AUDIO_STALL_TIMEOUT:
+                                stop_reason = f"录制开始后连续 {silent_seconds} 秒未采集到声音"
+                                capture_failed = True
+                                break
                 if not st.get("paused"):
                     if platform.live_still_on(page):
                         end_votes = 0
@@ -914,7 +935,7 @@ def _do_record(task, report=None):
                 try:
                     # 读取封装时长，排除暂停、转码和浏览器退出耗时，同时验证音轨存在。
                     final_duration = (capture.saved_duration if isinstance(capture, BrowserAudioCapture)
-                                      else audio_duration(ffmpeg_bin, out_path))
+                                      else audio_duration(ffmpeg_bin, out_path, heartbeat))
                 except Exception as exc:
                     tail_error = str(exc)
             if capture_warning and not final_duration and not tail_error:
