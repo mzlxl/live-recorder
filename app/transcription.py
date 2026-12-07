@@ -135,14 +135,8 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
     try:
         if part_index is not None and backend == "siliconflow":
             from app import siliconflow
-            settings = config.siliconflow_settings()
-            if not settings["api_key"]:
-                raise ValueError("未配置硅基流动 API Key：请设置 RECORDER_SILICONFLOW_API_KEY 或 .model-settings.json 的 api_key")
-            text = siliconflow.transcribe_file(part_path, settings)
-            result = siliconflow._timed_paragraphs(text, 0, job_duration)
-            payload = json.dumps(result, ensure_ascii=False)
-            db.checkpoint_part(rec_id, part_index, job_duration, payload, attempt=attempt)
-            finish("completed", payload)
+            result = siliconflow.recognize_part(job, stopping, check)
+            finish("completed", json.dumps(result, ensure_ascii=False))
         elif part_index is not None and model_file:
             module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"
             command = [sys.executable, "-m", module, db.DB_PATH, str(rec_id), model_file,
@@ -167,7 +161,7 @@ def process(job, model_file, stopping, backend="whisper_cpp"):
                     raise RuntimeError(f"{label}转写进程异常退出（{proc.returncode}），请检查内存和模型后重试")
         elif backend == "siliconflow":
             from app import siliconflow
-            siliconflow.recognize(rec_id, stopping, check)
+            siliconflow.recognize(rec_id, stopping, check, attempt=attempt)
         elif model_file:
             # 原生推理异常只结束子进程；SQLite 事务保留最后一个完整块。
             module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"

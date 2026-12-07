@@ -164,6 +164,38 @@ class ProcessingTests(unittest.TestCase):
         self.assertFalse(source.exists())
         self.assertGreaterEqual(probe_audio(ffmpeg, target)["duration"], 1.9)
 
+    def test_silent_raw_is_retained_without_automatic_retry(self):
+        rec_id = db.create_recording(self.task)
+        source = self.raw / "silence.webm"
+        target = self.audio / "silence.m4a"
+        subprocess.run([detect_ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                        "-t", "2", str(source)], check=True, timeout=15)
+        with db._conn() as conn:
+            conn.execute("UPDATE recordings SET raw_path=? WHERE id=?", (str(source), rec_id))
+        db.finish_recording(rec_id, str(target), 2, 0, "failed", "验收触发")
+        self.assertTrue(processing.retry(rec_id, "save"))
+        self.assertTrue(processing.save_retry())
+        row = db.get_recording(rec_id)
+        now = datetime.now(processing.BEIJING) + timedelta(days=1)
+        self.assertIn("全程静音", row["error"])
+        self.assertEqual((row["status"], source.exists(), target.exists()), ("failed", True, False))
+        self.assertFalse(processing.retry(rec_id, "save", trigger="auto", now=now))
+
+    def test_save_probe_timeout_finishes_attempt_and_preserves_raw(self):
+        rec_id = db.create_recording(self.task)
+        source = self.raw / "probe.webm"
+        source.write_bytes(b"fixture")
+        target = self.audio / "probe.m4a"
+        with db._conn() as conn:
+            conn.execute("UPDATE recordings SET raw_path=? WHERE id=?", (str(source), rec_id))
+        db.finish_recording(rec_id, str(target), 2, 0, "failed", "验收触发")
+        self.assertTrue(processing.retry(rec_id, "save"))
+        with patch.object(processing, "convert_audio", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)):
+            self.assertTrue(processing.save_retry())
+        self.assertEqual(db.get_recording(rec_id)["status"], "failed")
+        self.assertTrue(source.exists())
+        self.assertTrue(processing.retry(rec_id, "save"))
+
     def test_save_worker_wakes_on_enqueue_and_resource_release_and_drains(self):
         ffmpeg = detect_ffmpeg()
         self.assertIsNotNone(ffmpeg)

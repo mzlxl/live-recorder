@@ -49,7 +49,7 @@ def transcript_backend():
     return "desktop", None
 
 
-# 云端转录：文件分片时长（秒），硅基流动限制单文件 ≤1 小时 / 50MB
+# 录音封存分段时长（秒），云端转写会再按上传规格切小片。
 PART_SECONDS = max(60, int(os.environ.get("RECORDER_PART_SECONDS", "3600")))
 SILICONFLOW_BASE_URL = os.environ.get("RECORDER_SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
 SILICONFLOW_API_KEY = os.environ.get("RECORDER_SILICONFLOW_API_KEY", "")

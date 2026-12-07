@@ -6,9 +6,11 @@ import threading
 import types
 import unittest
 from pathlib import Path
+from ssl import SSLEOFError
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
-from app import db, transcription
+from app import db, knowledge, processing, siliconflow, transcription
 
 
 class TranscriptTests(unittest.TestCase):
@@ -20,6 +22,55 @@ class TranscriptTests(unittest.TestCase):
         db.init_db()
         self.task = db.create_task("测试", "https://www.douyin.com/user/example")
         self.rec = db.create_recording(self.task)
+
+    def test_cloud_retries_tls_eof_but_not_rejected_credentials(self):
+        path = Path(db.DB_PATH).with_name("sample.m4a")
+        path.write_bytes(b"audio")
+        settings = {"api_key": "test", "base_url": "https://example.com", "model": "test"}
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"text":"ok"}'
+        with patch("urllib.request.urlopen", side_effect=[URLError(SSLEOFError()), response]) as upload, \
+             patch("app.siliconflow.time.sleep"):
+            self.assertEqual(siliconflow.transcribe_file(path, settings), "ok")
+            self.assertEqual(upload.call_count, 2)
+        denied = HTTPError(settings["base_url"], 401, "denied", {}, None)
+        with patch("urllib.request.urlopen", side_effect=denied) as upload:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                siliconflow.transcribe_file(path, settings)
+            upload.assert_called_once()
+
+    def test_cloud_part_resumes_and_preserves_already_completed_later_part(self):
+        knowledge.init()
+        path = Path(db.DB_PATH).with_name("sample.m4a")
+        path.write_bytes(b"audio")
+        db.finish_recording(self.rec, str(path), 920, path.stat().st_size)
+        db.upsert_part(self.rec, 0, str(path), 0, 620, path.stat().st_size)
+        db.upsert_part(self.rec, 1, str(path), 620, 300, path.stat().st_size)
+        db.queue_part_transcript(self.rec)
+        settings = {"api_key": "test", "base_url": "https://example.com", "model": "test"}
+        stopping = threading.Event()
+        with patch.object(transcription.config, "siliconflow_settings", return_value=settings), \
+             patch.object(siliconflow, "_slice_part") as cut, \
+             patch.object(siliconflow, "transcribe_file", side_effect=["第一段", ValueError("中断")]), \
+             self.assertLogs(level="ERROR"):
+            transcription.process(db.claim_transcript(), None, stopping, "siliconflow")
+            self.assertEqual([args.args[1:3] for args in cut.call_args_list], [(0, 300), (300, 300)])
+        self.assertEqual(db.get_part_transcript(self.rec, 0)["processed"], 300)
+        later = db.claim_transcript()
+        self.assertEqual(later["part_index"], 1)
+        paragraphs = json.dumps([[{"start": 0, "end": 300, "text": "后段"}]])
+        db.set_part_transcript_result(self.rec, 1, "completed", paragraphs, attempt=later["attempt"])
+        self.assertEqual(db.get_transcript(self.rec)["error"], "中断")
+        self.assertTrue(processing.retry(self.rec, "transcript"))
+        with patch.object(transcription.config, "siliconflow_settings", return_value=settings), \
+             patch.object(siliconflow, "_slice_part") as cut, \
+             patch.object(siliconflow, "transcribe_file", side_effect=["第二段", "第三段"]):
+            transcription.process(db.claim_transcript(), None, stopping, "siliconflow")
+            self.assertEqual([args.args[1:3] for args in cut.call_args_list], [(300, 300), (600, 20)])
+        final = db.get_transcript(self.rec)
+        self.assertEqual((final["status"], final["processed"], final["error"]), ("completed", 920, ""))
+        self.assertEqual([(g[0]["start"], g[0]["text"]) for g in json.loads(final["paragraphs"])],
+                         [(0, "第一段"), (300, "第二段"), (600, "第三段"), (620, "后段")])
 
     def test_finalize_and_resume(self):
         db.finish_recording(self.rec, "sample.m4a", 10, 40)

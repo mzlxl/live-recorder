@@ -136,7 +136,7 @@ python run.py
 
 **转录引擎**（录音库工具栏的「转写：硅基流动 / 本地模型」按钮切换，全局生效，默认硅基流动）：
 
-- 硅基流动使用 OpenAI 兼容的 `/v1/audio/transcriptions` 接口和 `FunAudioLLM/SenseVoiceSmall` 模型，国内直连、价格页标免费（需实名认证）。录制中每满 1 小时封存一段并立即转写，逐片上传，满足单文件 ≤1 小时 / 50MB 限制，后续段落与第二轮录制并行处理。云端不返回时间戳，文稿按句子字数比例估算分配到分片时长内，逐句回听与知识库索引沿用原有逻辑（时间为近似值）。
+- 硅基流动使用 OpenAI 兼容的 `/v1/audio/transcriptions` 接口和 `FunAudioLLM/SenseVoiceSmall` 模型。录音封存后，云端转写按最多 5 分钟的音频片上传。长音频使用临时压缩副本，每片成功后写入断点。临时断连会有限次重试，分段失败后可从断点续跑。云端不返回时间戳，逐句回听采用每片内按字数分配的近似时间。
 - 配置 Key：在部署目录 `.env` 设置 `RECORDER_SILICONFLOW_API_KEY`，或在 `.model-settings.json` 中把 `base_url` 指向硅基流动并填写 `api_key`。专用环境变量优先；仅当 `.model-settings.json` 的 `base_url` 含 `siliconflow` 时复用其 Key，避免用错其他服务的凭证。可选 `RECORDER_SILICONFLOW_MODEL` 改模型，`RECORDER_PART_SECONDS` 改分片秒数（默认 3600）。
 - 未配置 Key 或未切换时，默认引擎仍显示为硅基流动但无法完成转录；此时在录音库切到「本地模型」即可用下面的本地方案。
 - 分片随录音一并删除（含「仅保留文稿」归档）；分片生成失败时云端转录会自动回退到整体文件现切。

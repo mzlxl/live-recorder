@@ -10,7 +10,7 @@ from pathlib import Path
 import config
 from app import db, executor, knowledge, worker
 from app.recorder import detect_ffmpeg
-from app.recorder.browser import audio_duration, convert_audio
+from app.recorder.browser import SILENT_AUDIO, audio_duration, convert_audio
 
 BEIJING = timezone(timedelta(hours=8))
 RETRY_DAYS = 3
@@ -124,7 +124,8 @@ def statuses(row, chat_enabled, embedding_enabled, now):
                 state = attempt["status"]
         count = row["counts"].get(stage, 0)
         can_retry = bool(not archived and state == "failed" and retryable)
-        exhausted = state == "failed" and not archived and (end < floor or count >= MAX_AUTO_ATTEMPTS)
+        silent = stage == "save" and SILENT_AUDIO in (error or "")
+        exhausted = state == "failed" and not archived and (silent or end < floor or count >= MAX_AUTO_ATTEMPTS)
         result[stage] = {
             "status": state, "error": error or "", "can_retry": can_retry,
             "auto_exhausted": exhausted,
@@ -162,13 +163,12 @@ def retry(rec_id, stage, base_id=None, trigger="manual", now=None):
         row = stage_records(conn, [rec_id]).get(rec_id)
         if not row or (base_id is not None and row["knowledge_base_id"] != base_id):
             return False
-        if not statuses(row, *models, now)[stage]["can_retry"]:
+        state = statuses(row, *models, now)[stage]
+        if not state["can_retry"]:
             return False
         if trigger == "auto":
             floor, ceiling = recovery_window(now)
-            if not floor <= (row["end_time"] or "") < ceiling:
-                return False
-            if row["counts"].get(stage, 0) >= MAX_AUTO_ATTEMPTS:
+            if not floor <= (row["end_time"] or "") < ceiling or state["auto_exhausted"]:
                 return False
             if conn.execute("""SELECT 1 FROM processing_attempts WHERE recording_id=? AND stage=?
                                AND trigger='auto' AND queued_at>=?""", (rec_id, stage, ceiling)).fetchone():
@@ -176,10 +176,13 @@ def retry(rec_id, stage, base_id=None, trigger="manual", now=None):
         if not db.queue_attempt(conn, rec_id, stage, trigger):
             return False
         if stage == "transcript":
-            # 自动补偿复用已落盘的有效断点，人工重试重新识别。
-            reset = ",paragraphs=NULL,processed=0,transcript_chars=0,transcript_size=0" if trigger == "manual" else ""
+            parts = conn.execute("""UPDATE part_transcripts SET status='queued',error=''
+                                    WHERE recording_id=? AND status='failed'""", (rec_id,)).rowcount
+            # 分段重试沿用已有文稿和断点，整条人工重试允许重新识别。
+            reset = (",paragraphs=NULL,processed=0,transcript_chars=0,transcript_size=0"
+                     if trigger == "manual" and not parts else "")
             conn.execute("UPDATE transcripts SET status='queued',error=''" + reset + " WHERE recording_id=?", (rec_id,))
-            if trigger == "manual":
+            if reset:
                 conn.execute("UPDATE recordings SET transcript_seconds=0 WHERE id=?", (rec_id,))
         elif stage == "knowledge":
             if row["has_segments"]:
@@ -212,6 +215,8 @@ def expire_attempts(now=None):
                 conn.execute("""UPDATE recordings SET status='failed',error=?,end_time=COALESCE(NULLIF(end_time,''),?)
                                 WHERE id=? AND status IN ('stopping','saving','failed')""", (error, db.now_str(), rec_id))
             elif row["stage"] == "transcript":
+                conn.execute("""UPDATE part_transcripts SET status='failed',error=?
+                                WHERE recording_id=? AND status='running'""", (error, rec_id))
                 conn.execute("UPDATE transcripts SET status='failed',error=? WHERE recording_id=? AND status IN ('running','queued')",
                              (error, rec_id))
             else:
@@ -391,7 +396,7 @@ def save_retry(stopping=None):
                     raw_file.unlink(missing_ok=True)
                 except OSError:
                     logging.exception("录音 %s 原始分片清理失败", rec_id)
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         error = f"{row['error']}；{exc}" if row["save_trigger"] == "watchdog" else str(exc)
         db.finish_recording(rec_id, path, row["duration"], row["file_size"], "failed", error, attempt)
     return True

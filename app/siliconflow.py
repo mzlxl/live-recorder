@@ -7,11 +7,16 @@
 使逐句回听与知识库索引无需改动。
 """
 import json
-import logging
 import os
 import re
+import ssl
 import subprocess
 import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.client import HTTPException
 
 import config
 from app import db
@@ -20,6 +25,8 @@ from app.transcription import simplified_text
 
 # 句子切分：中文标点优先，按标点断句后按字数分配时长
 _SENTENCE_END = re.compile(r"[。！？!?；;]+")
+UPLOAD_SECONDS = 300
+UPLOAD_BYTES = 50_000_000
 
 
 def _split_sentences(text):
@@ -48,15 +55,14 @@ def _timed_paragraphs(text, start, duration):
         return []
     weights = [len(s) for s in sentences]
     total = sum(weights) or 1
-    span = max(duration, len(sentences) * 0.2)
     groups = []
     group = []
     length = 0
-    for index, sentence in enumerate(sentences):
-        seg_start = start + span * sum(weights[:index]) / total
-        seg_end = start + span * sum(weights[:index + 1]) / total
-        if seg_end <= seg_start:
-            seg_end = seg_start + 0.2
+    used = 0
+    for sentence, weight in zip(sentences, weights):
+        seg_start = start + duration * used / total
+        used += weight
+        seg_end = start + duration * used / total
         entry = {"start": round(seg_start, 3), "end": round(seg_end, 3),
                  "text": simplified_text(sentence)}
         if group and (entry["start"] - group[-1]["end"] >= 2 or length + len(entry["text"]) > 160 or len(group) >= 5):
@@ -69,12 +75,8 @@ def _timed_paragraphs(text, start, duration):
     return groups
 
 
-def transcribe_file(path, settings, timeout=300):
+def transcribe_file(path, settings, timeout=75, check=None):
     """调用硅基流动转录单个音频文件，返回识别文本。"""
-    import urllib.error
-    import urllib.request
-    import uuid
-
     url = settings["base_url"].rstrip("/") + "/audio/transcriptions"
     boundary = "----recorder" + uuid.uuid4().hex
     filename = os.path.basename(path)
@@ -87,109 +89,109 @@ def transcribe_file(path, settings, timeout=300):
                  f"filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode("utf-8")
     tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
     with open(path, "rb") as fh:
+        if os.fstat(fh.fileno()).st_size >= UPLOAD_BYTES:
+            raise ValueError("硅基流动单次上传的音频必须小于 50 MB")
         body = head + file_head + fh.read() + tail
     request = urllib.request.Request(
         url, data=body, method="POST",
         headers={"Authorization": "Bearer " + settings["api_key"],
                  "Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"硅基流动转录失败（HTTP {exc.code}）：{detail}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"连接硅基流动失败：{exc.reason}") from exc
-    text = payload.get("text")
-    if not isinstance(text, str):
-        raise RuntimeError("硅基流动未返回有效文本")
-    return text
+    for delay in (2, 4, 0):
+        if check:
+            check()
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                return payload["text"]
+            raise ValueError("响应缺少 text 字段")
+        except urllib.error.HTTPError as exc:
+            with exc:
+                detail = exc.read(300).decode("utf-8", "replace")
+            if not delay or exc.code not in (429, 500, 502, 503, 504):
+                raise RuntimeError(f"硅基流动转录失败（HTTP {exc.code}）：{detail}") from exc
+        except (urllib.error.URLError, ssl.SSLEOFError, ConnectionError, TimeoutError, HTTPException) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if not delay or isinstance(reason, ssl.SSLCertVerificationError):
+                raise RuntimeError(f"连接硅基流动失败：{reason}") from exc
+        except ValueError as exc:
+            if not delay:
+                raise RuntimeError("硅基流动未返回有效文本") from exc
+        time.sleep(delay)
 
 
 def _slice_part(file_path, offset, duration, target):
-    """切出单个分片：优先 stream copy，失败时降级为 AAC 重编码。"""
+    """只压缩上传副本，避免大文件上传和高码率超限。"""
     ffmpeg = detect_ffmpeg() or "ffmpeg"
-    commands = [
-        [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset), "-i", file_path,
-         "-t", str(duration), "-c", "copy", "-avoid_negative_ts", "make_zero", target],
-        [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset), "-i", file_path,
-         "-t", str(duration), "-vn", "-c:a", "aac", "-b:a", "128k", target],
-    ]
-    errors = []
-    for cmd in commands:
-        result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=300)
-        if result.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0:
-            return os.path.getsize(target)
-        errors.append((result.stderr or "").strip()[-200:])
-    raise ValueError("音频分片失败：" + " / ".join(errors))
+    cmd = [ffmpeg, "-y", "-v", "error", "-nostdin", "-ss", str(offset), "-i", file_path,
+           "-t", str(duration), "-map", "0:a:0", "-c:a", "aac", "-ac", "1", "-ar", "16000",
+           "-b:a", "64k", target]
+    result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=75)
+    if result.returncode or not os.path.isfile(target) or not os.path.getsize(target):
+        raise ValueError("音频分片失败：" + result.stderr.strip()[-200:])
 
 
-def recognize(rec_id, stopping, check=None):
-    """逐分片转录并写入 SQLite 断点。"""
-    record = db.get_recording(rec_id)
-    if not record:
-        raise ValueError("录音记录不存在")
+def _recognize_ranges(ranges, state, stopping, check, checkpoint):
     settings = config.siliconflow_settings()
     if not settings["api_key"]:
         raise ValueError("未配置硅基流动 API Key：请设置 RECORDER_SILICONFLOW_API_KEY 或 .model-settings.json 的 api_key")
-
-    parts = db.list_parts(rec_id)
-    state = db.get_transcript(rec_id)
     result = json.loads(state["paragraphs"] or "[]")
     processed = float(state["processed"] or 0)
-    total_duration = float(record["duration"] or 0)
 
-    # 临时目录放在有明确写权限的 storage 下（部分容器 /tmp 挂载受限）
+    def keep_running():
+        if stopping.is_set():
+            raise InterruptedError
+        if check:
+            check()
+
     temp_root = os.path.join(os.path.dirname(db.DB_PATH), "sf-temp")
     os.makedirs(temp_root, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="recorder-sf-", dir=temp_root) as tmp:
-        for index, part in enumerate(parts):
-            offset = float(part["start_offset"] or 0)
-            duration = float(part["duration"] or 0)
-            if offset + duration <= processed:
-                continue
-            if stopping.is_set():
-                raise InterruptedError
-            if check:
-                check()
-            src = part["file_path"]
-            if not os.path.isfile(src) or os.path.getsize(src) == 0:
-                # 分片文件缺失时从整体文件现切
-                if not record.get("file_path") or not os.path.isfile(record["file_path"]):
-                    raise ValueError(f"第 {index + 1} 个分片及整体录音均不可用")
-                src = os.path.join(tmp, f"part_{index}.m4a")
-                _slice_part(record["file_path"], offset, duration, src)
-            text = transcribe_file(src, settings)
-            result.extend(_timed_paragraphs(text, offset, duration))
-            processed = offset + duration
-            payload = json.dumps(result, ensure_ascii=False)
-            if not db.checkpoint(rec_id, processed, payload):
-                raise InterruptedError
-
-    # 没有分片表的历史录音：按配置时长内存切片（必须有自己的临时目录作用域）
-    if not parts:
-        path = record.get("file_path")
-        if not path or not os.path.isfile(path):
-            raise ValueError("录音文件缺失，请还原文件后重试")
-        with tempfile.TemporaryDirectory(prefix="recorder-sf-", dir=temp_root) as tmp:
-            offset = processed
-            while offset < total_duration:
-                if stopping.is_set():
+        for path, source_offset, start, duration in ranges:
+            end = start + duration
+            offset = max(start, processed)
+            while offset < end:
+                keep_running()
+                if not path or not os.path.isfile(path) or not os.path.getsize(path):
+                    raise ValueError("录音文件缺失或为空，请还原文件后重试")
+                span = min(UPLOAD_SECONDS, end - offset)
+                chunk = path
+                if source_offset is not None or offset != start or span < duration or os.path.getsize(path) >= UPLOAD_BYTES:
+                    chunk = os.path.join(tmp, "chunk.m4a")
+                    _slice_part(path, (source_offset or 0) + (offset - start), span, chunk)
+                text = transcribe_file(chunk, settings, check=keep_running)
+                keep_running()
+                result.extend(_timed_paragraphs(text, offset, span))
+                offset = processed = min(offset + span, end)
+                if not checkpoint(processed, json.dumps(result, ensure_ascii=False)):
                     raise InterruptedError
-                if check:
-                    check()
-                duration = min(config.PART_SECONDS, total_duration - offset)
-                chunk = os.path.join(tmp, f"chunk_{int(offset)}.m4a")
-                _slice_part(path, offset, duration, chunk)
-                text = transcribe_file(chunk, settings)
-                result.extend(_timed_paragraphs(text, offset, duration))
-                offset += duration
-                processed = offset
-                payload = json.dumps(result, ensure_ascii=False)
-                if not db.checkpoint(rec_id, processed, payload):
-                    raise InterruptedError
+    return result
 
-    payload = json.dumps(result, ensure_ascii=False)
-    db.set_transcript_result(rec_id, "completed", payload)
+
+def recognize_part(job, stopping, check=None):
+    rec_id, index, attempt = job["recording_id"], job["part_index"], job["attempt"]
+    ranges = [(job["part_path"], None, 0, float(job["part_duration"]))]
+    return _recognize_ranges(ranges, job, stopping, check,
+                             lambda progress, payload: db.checkpoint_part(rec_id, index, progress, payload, attempt))
+
+
+def recognize(rec_id, stopping, check=None, attempt=None):
+    """逐分片转录并写入 SQLite 断点，兼容没有录音分段的历史数据。"""
+    record = db.get_recording(rec_id)
+    if not record:
+        raise ValueError("录音记录不存在")
+    parts = db.list_parts(rec_id)
+    ranges = []
+    for part in parts:
+        path = part["file_path"]
+        offset = float(part["start_offset"] or 0)
+        available = path and os.path.isfile(path) and os.path.getsize(path) > 0
+        ranges.append((path if available else record["file_path"], None if available else offset,
+                       offset, float(part["duration"] or 0)))
+    if not ranges:
+        ranges.append((record["file_path"], None, 0, float(record["duration"] or 0)))
+    result = _recognize_ranges(ranges, db.get_transcript(rec_id), stopping, check,
+                               lambda progress, payload: db.checkpoint(rec_id, progress, payload, attempt))
+    db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
     return result

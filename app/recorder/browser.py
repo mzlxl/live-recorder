@@ -15,6 +15,8 @@ import threading
 import time
 import uuid
 
+SILENT_AUDIO = "采集到的音轨全程静音"
+
 _START_JS = """() => {
     if (window.__lrCapture) return window.__lrCapture.start();
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -22,6 +24,7 @@ _START_JS = """() => {
     const ctx = new AudioCtx();
     const dest = ctx.createMediaStreamDestination();
     const connected = new WeakMap();
+    const elementSources = new WeakMap();
     let count = 0;
     const connect = (el) => {
         const stream = el.srcObject;
@@ -31,8 +34,12 @@ _START_JS = """() => {
         try {
             el.muted = false;
             el.volume = 1;
-            const src = track ? ctx.createMediaStreamSource(new MediaStream([track]))
-                              : ctx.createMediaElementSource(el);
+            // 同一个元素只允许创建一次 MediaElementSource，切回普通 src 时重用它。
+            let src = track ? ctx.createMediaStreamSource(new MediaStream([track])) : elementSources.get(el);
+            if (!src) {
+                src = ctx.createMediaElementSource(el);
+                elementSources.set(el, src);
+            }
             if (previous) previous.src.disconnect();
             src.connect(dest);
             if (!track) src.connect(ctx.destination);
@@ -183,7 +190,7 @@ def convert_audio(ffmpeg_bin, raw_path, out_path, timeout, heartbeat=None):
             raise ValueError((stderr or "ffmpeg 转码失败").strip()[-300:])
         peak = re.search(r"max_volume: ([-.0-9]+) dB", stderr)
         if peak and float(peak[1]) <= -90:
-            raise ValueError("采集到的音轨全程静音，请检查直播间声音或配置系统音频设备")
+            raise ValueError(SILENT_AUDIO + "，请检查直播间声音或配置系统音频设备")
         duration = audio_duration(ffmpeg_bin, temporary)
         if heartbeat:
             heartbeat()

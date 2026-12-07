@@ -202,6 +202,22 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
                     print("[采集] 浏览器采集已启动")
                     capture.wait(seconds)
                     assert capture._chunks > 0, "录制期间没有音频回传"
+                    page.evaluate("""() => {
+                        const a = document.querySelector('audio');
+                        const ctx = new AudioContext();
+                        const source = ctx.createOscillator();
+                        const dest = ctx.createMediaStreamDestination();
+                        source.connect(dest);
+                        source.start();
+                        window.testStreamSource = source;
+                        a.srcObject = dest.stream;
+                    }""")
+                    page.wait_for_function("() => window.__lrCapture.elements() >= 2", timeout=5000)
+                    page.evaluate("""() => {
+                        window.testStreamSource.stop();
+                        document.querySelector('audio').srcObject = null;
+                    }""")
+                    page.wait_for_function("() => window.__lrCapture.elements() >= 3", timeout=5000)
                     capture.rotate(str(first_part), str(out_path), str(work / "tail.webm"), lambda *_: True)
                     capture.wait(seconds)
                     capture.wait_rotations()
@@ -218,7 +234,7 @@ def self_test(ffmpeg, seconds=5, mode="browser"):
         info, play = verify_file(ffmpeg, out_path, min_seconds=seconds * 0.6)
         if mode == "browser":
             first = probe_audio(ffmpeg, first_part, min_seconds=seconds * 0.6)
-            print(f"[分段] 同一播放器连续产出两段非静音音频，时长 {first['duration']:.2f}s / {info['duration']:.2f}s")
+            print(f"[分段] 播放器切换音源后，两段音频均有声音，时长 {first['duration']:.2f}s / {info['duration']:.2f}s")
         print(f"[产物] {out_path.name} {out_path.stat().st_size} 字节，"
               f"时长 {info['duration']:.2f}s，平均音量 {info['mean_volume']:.1f}dB")
         print(f"[播放] Chromium 已打开并播放，进度 {play['currentTime']:.2f}s / {play['duration']:.2f}s")

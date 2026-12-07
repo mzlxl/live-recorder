@@ -433,32 +433,25 @@ def set_part_transcript_result(rec_id, part_index, status, paragraphs=None, erro
                 for sentence in group:
                     sentence["start"] = round(float(sentence.get("start") or 0) + offset, 3)
                     sentence["end"] = round(float(sentence.get("end") or 0) + offset, 3)
-            state = c.execute("SELECT paragraphs FROM transcripts WHERE recording_id=?", (rec_id,)).fetchone()
-            merged = json.loads(state["paragraphs"] or "[]") if state else []
-            merged = [group for group in merged if group and float(group[0].get("start") or 0) < offset - 0.001]
-            merged.extend(incoming)
-            merged.sort(key=lambda group: float(group[0].get("start") or 0))
-            c.execute("""UPDATE part_transcripts SET status='completed',paragraphs=?,processed=?,error=''
-                         WHERE recording_id=? AND part_index=? AND status='running'""",
-                      (json.dumps(incoming, ensure_ascii=False), round(offset + float(part["duration"] or 0), 3),
-                       rec_id, part_index))
+            updated = c.execute("""UPDATE part_transcripts SET status='completed',paragraphs=?,processed=?,error=''
+                                   WHERE recording_id=? AND part_index=? AND status='running'""",
+                                (json.dumps(incoming, ensure_ascii=False), round(offset + float(part["duration"] or 0), 3),
+                                 rec_id, part_index))
+            if not updated.rowcount:
+                return False
+            completed = c.execute("""SELECT paragraphs,processed FROM part_transcripts
+                                      WHERE recording_id=? AND status='completed' ORDER BY part_index""",
+                                  (rec_id,)).fetchall()
+            merged = [group for row in completed for group in json.loads(row["paragraphs"] or "[]")]
+            payload = json.dumps(merged, ensure_ascii=False)
             c.execute("""UPDATE transcripts SET paragraphs=?,processed=?,transcript_chars=?,transcript_size=?
                          WHERE recording_id=?""",
-                      (json.dumps(merged, ensure_ascii=False), round(offset + float(part["duration"] or 0), 3),
-                       *transcript_metrics(json.dumps(merged, ensure_ascii=False)), rec_id))
+                      (payload, max(row["processed"] for row in completed), *transcript_metrics(payload), rec_id))
         else:
             c.execute("""UPDATE part_transcripts SET status=?,error=?
                          WHERE recording_id=? AND part_index=? AND status='running'""",
                       (status, error, rec_id, part_index))
-        pending = c.execute("""SELECT 1 FROM part_transcripts
-                               WHERE recording_id=? AND status IN ('queued','running') LIMIT 1""",
-                            (rec_id,)).fetchone()
-        failed = c.execute("""SELECT 1 FROM part_transcripts
-                              WHERE recording_id=? AND status='failed' LIMIT 1""", (rec_id,)).fetchone()
-        record = c.execute("SELECT status FROM recordings WHERE id=?", (rec_id,)).fetchone()
-        if not pending and record and record["status"] == "completed":
-            c.execute("""UPDATE transcripts SET status=? WHERE recording_id=? AND status='running'""",
-                      ("failed" if failed else "completed", rec_id))
+        _finish_partial_transcript(c, rec_id)
         if status == "completed":
             seconds = _attempt_seconds(c, attempt)
             if seconds:
@@ -467,19 +460,25 @@ def set_part_transcript_result(rec_id, part_index, status, paragraphs=None, erro
         return True
 
 
+def _finish_partial_transcript(c, rec_id):
+    record = c.execute("SELECT status FROM recordings WHERE id=?", (rec_id,)).fetchone()
+    if not record or record["status"] != "completed":
+        return False
+    failed = c.execute("""SELECT error FROM part_transcripts WHERE recording_id=? AND status='failed'
+                           ORDER BY part_index LIMIT 1""", (rec_id,)).fetchone()
+    c.execute("""UPDATE transcripts SET status=?,error=?
+                 WHERE recording_id=? AND status='running'
+                   AND EXISTS(SELECT 1 FROM part_transcripts WHERE recording_id=?)
+                   AND NOT EXISTS(SELECT 1 FROM part_transcripts WHERE recording_id=? AND status IN ('queued','running'))""",
+              ("failed" if failed else "completed", failed["error"] if failed else "", rec_id, rec_id, rec_id))
+    return True
+
+
 def finish_partial_transcript(rec_id):
     """任务停止后收尾：分段转写全部完成时才把整场转写标记为完成。"""
     with _conn() as c:
-        record = c.execute("SELECT status FROM recordings WHERE id=?", (rec_id,)).fetchone()
-        if not record or record["status"] != "completed":
-            return False
-        c.execute("""UPDATE transcripts SET status=CASE WHEN EXISTS(
-                       SELECT 1 FROM part_transcripts WHERE recording_id=? AND status='failed')
-                       THEN 'failed' ELSE 'completed' END
-                     WHERE recording_id=? AND status='running' AND NOT EXISTS(
-                       SELECT 1 FROM part_transcripts WHERE recording_id=? AND status IN ('queued','running'))""",
-                  (rec_id, rec_id, rec_id))
-        return True
+        c.execute("BEGIN IMMEDIATE")
+        return _finish_partial_transcript(c, rec_id)
 
 
 def add_paused_seconds(rec_id, seconds):

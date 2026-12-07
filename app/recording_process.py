@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import signal
 import subprocess
+import sys
 import time
 
 import config
@@ -54,6 +55,25 @@ def _signal(pid, sig):
         pass
 
 
+def _parent_pids():
+    if sys.platform == "linux":
+        # 直接读取内核进程表，内存压力下不用再启动和调度一个 ps 进程。
+        parents = {}
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    with open(os.path.join(entry.path, "stat"), "rb") as stat:
+                        _, ppid, *_ = stat.read().rsplit(b")", 1)[1].split()
+                    parents[int(entry.name)] = int(ppid)
+                except (ProcessLookupError, FileNotFoundError, PermissionError):
+                    continue
+        return parents
+    table = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True, timeout=2)
+    return {int(pid): int(ppid) for pid, ppid in (line.split() for line in table.splitlines())}
+
+
 def _kill_tree(process):
     if not process.is_alive():
         return
@@ -70,9 +90,7 @@ def _kill_tree(process):
         _signal(process.pid, signal.SIGSTOP)
         try:
             for _ in range(4):
-                table = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True, timeout=2)
-                descendants = {int(pid): int(ppid) for pid, ppid in
-                               (line.split() for line in table.splitlines())}
+                descendants = _parent_pids()
                 pending = {pid for pid, ppid in descendants.items() if ppid in frozen and pid not in frozen}
                 if not pending:
                     break
@@ -113,7 +131,8 @@ def supervise(task, force_browser, state):
     process = ctx.Process(target=_record_child,
                           args=(task, force_browser, (db.DB_PATH, overrides), command, child_events),
                           daemon=True)
-    started = last_tick = time.monotonic()
+    started = last_tick = last_poll = time.monotonic()
+    capture_grace_used = False
     phase = "checking"
     result = None
     message = ""
@@ -133,12 +152,15 @@ def supervise(task, force_browser, state):
                     break
                 phase, rec_id = value
                 last_tick = time.monotonic()
+                capture_grace_used = False
                 state.update(phase=phase, rec_id=rec_id)
                 if phase in ("stopping", "saving", "closing"):
                     state["stop"] = True
             if not process.is_alive() and not events.poll():
                 break
             now = time.monotonic()
+            poll_gap = now - last_poll
+            last_poll = now
             stop_at = state.get("stop_at")
             if state.get("service_stopping") and stop_at is not None and now >= stop_at:
                 message = "服务停止，回收录制进程"
@@ -147,7 +169,12 @@ def supervise(task, force_browser, state):
             elif phase in ("checking", "recording", "stopping") and stop_at is not None and now >= stop_at:
                 message = "等待录制进程停止超时"
             elif phase in ("recording", "stopping") and now - last_tick >= CAPTURE_TIMEOUT:
-                message = "录制进程失去响应"
+                if phase == "recording" and stop_at is None and not capture_grace_used and poll_gap >= CAPTURE_TIMEOUT / 2:
+                    logging.getLogger("uvicorn.error").warning(
+                        "任务 %s 的录制监督停顿 %.1f 秒，等待录制进程恢复心跳", task["id"], poll_gap)
+                    last_tick, capture_grace_used = now, True
+                else:
+                    message = "录制进程失去响应"
             elif phase == "saving" and now - last_tick >= SAVE_TIMEOUT:
                 message = "保存进程失去响应"
             elif phase == "closing" and now - last_tick >= CLOSE_TIMEOUT:

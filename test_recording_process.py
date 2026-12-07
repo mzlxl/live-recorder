@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import config
 from app import db, executor, processing, recording_process
@@ -78,6 +78,29 @@ class RecordingProcessTests(unittest.TestCase):
         self.assertFalse(executor.is_running(self.task_id))
         self._assert_tree_reaped()
         self.assertIsNone(sibling.poll())
+
+    def test_supervisor_delay_gives_recording_one_chance_to_resume(self):
+        for resumes, expected in ((True, "saved"), (False, "录制进程失去响应")):
+            with self.subTest(resumes=resumes):
+                clock = [0]
+                moments = iter([(1, True), (51, False), (52 if resumes else 101, resumes)])
+
+                def poll(_timeout):
+                    clock[0], ready = next(moments)
+                    return ready
+
+                ctx, events, process = Mock(), Mock(), Mock()
+                ctx.Pipe.return_value = (events, Mock())
+                ctx.Process.return_value = process
+                events.poll.side_effect = poll
+                events.recv.side_effect = [("progress", ("recording", None)), ("result", "saved")]
+                process.is_alive.side_effect = [True, True, False] if resumes else [True, True, True, False]
+                state = {"rec_id": None}
+                with patch.object(recording_process.multiprocessing, "get_context", return_value=ctx), \
+                     patch.object(recording_process.time, "monotonic", side_effect=lambda: clock[0]), \
+                     patch.object(recording_process, "_kill_tree") as kill:
+                    self.assertEqual(recording_process.supervise(self.task, False, state), expected)
+                    self.assertEqual(kill.call_count, 0 if resumes else 1)
 
     def test_stop_timeout_preserves_raw_and_recovers_previous_segment(self):
         rec_id = db.create_recording(self.task_id)
