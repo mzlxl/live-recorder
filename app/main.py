@@ -605,7 +605,7 @@ async def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
 
 
 @app.post("/api/knowledge-bases/{base_id}/ask/stream")
-async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
+async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk, request: Request):
     args, filters, after_id, saved = await run_in_threadpool(prepare_knowledge_answer, base_id, body)
 
     async def generate():
@@ -620,6 +620,8 @@ async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
                     if event is None:
                         break
                     if event["type"] == "complete":
+                        if await request.is_disconnected():
+                            break
                         result = {key: value for key, value in event.items() if key != "type"}
                         result = await run_in_threadpool(finish_knowledge_answer, body, result, after_id)
                         yield json.dumps({**result, "type": "complete"}, ensure_ascii=False) + "\n"
