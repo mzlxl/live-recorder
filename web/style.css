@@ -1718,6 +1718,20 @@ audio {
   color: var(--muted);
   font-size: 14px;
 }
+.knowledge-conversations {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 6px;
+  min-width: 0;
+}
+.knowledge-conversations select {
+  width: 100%;
+  min-width: 0;
+}
+#knowledge-more-turns {
+  display: flex;
+  margin: 0 auto 12px;
+}
 .knowledge-create-panel {
   padding-top: 10px;
   border-top: 1px solid var(--line);

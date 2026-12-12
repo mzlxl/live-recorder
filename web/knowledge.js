@@ -1,4 +1,10 @@
-let knowledgeHistory = [];
+let knowledgeChatVersion = 0;
+let knowledgeConversationBase = "";
+let knowledgeConversation = "";
+let knowledgeConversations = [];
+let knowledgeConversationBefore = null;
+let knowledgeTurnBefore = null;
+let loadingKnowledgeConversation = false;
 let knowledgeVersion = 0;
 let pendingKnowledgeTurn = null;
 let knowledgeStream = null;
@@ -22,7 +28,7 @@ async function loadKnowledge(selected = $("#knowledge-base").value) {
     fillKnowledgeSelect($("#knowledge-base"), bases, "选择知识库", selected || bases[0]?.id);
     fillKnowledgeSelect($("#knowledge-task"), taskList, "全部任务", $("#knowledge-task").value);
     showKnowledgeModelStatus(model);
-    updateKnowledgeScope();
+    await loadKnowledgeConversationBase();
   } catch (e) {
     $("#knowledge-status").textContent = e.message;
   }
@@ -67,8 +73,8 @@ async function loadKnowledgeSources() {
 function updateKnowledgeScope() {
   const available = Boolean($("#knowledge-base").value);
   $("#knowledge-question").disabled = !available;
-  $("#knowledge-send").disabled = !available || Boolean(pendingKnowledgeTurn);
-  $('#knowledge-query button[value="search"]').disabled = !available || Boolean(pendingKnowledgeTurn);
+  $("#knowledge-send").disabled = !available || loadingKnowledgeConversation || Boolean(pendingKnowledgeTurn);
+  $('#knowledge-query button[value="search"]').disabled = !available || loadingKnowledgeConversation || Boolean(pendingKnowledgeTurn);
   $("#knowledge-archives-open").disabled = !available;
   $("#knowledge-status").textContent = available ? "" : "创建知识库后，即可在录制任务中选择。";
 }
@@ -84,12 +90,113 @@ function showKnowledgeModelStatus(model) {
 function resetKnowledgeConversation() {
   knowledgeStream?.abort();
   knowledgeStream = null;
-  knowledgeHistory = [];
+  knowledgeChatVersion++;
+  knowledgeConversation = "";
+  knowledgeTurnBefore = null;
+  loadingKnowledgeConversation = false;
+  $("#knowledge-more-turns").hidden = true;
+  $("#knowledge-conversation").value = "";
   pendingKnowledgeTurn = null;
   $("#knowledge-question").value = "";
   $("#knowledge-results").replaceChildren();
   $("#knowledge-welcome").hidden = false;
   updateKnowledgeScope();
+}
+
+function showKnowledgeConversations() {
+  const select = $("#knowledge-conversation");
+  select.replaceChildren(new Option(knowledgeConversations.length ? "选择会话" : "暂无会话", ""));
+  for (const item of knowledgeConversations) {
+    const title = [...item.title];
+    const label = title.length > 42 ? title.slice(0, 42).join("") + "…" : item.title;
+    select.add(new Option(label, item.id));
+  }
+  select.value = knowledgeConversation;
+  select.disabled = !knowledgeConversations.length;
+  $("#knowledge-more-conversations").hidden = !knowledgeConversationBefore;
+}
+
+function knowledgeConversationsPath(base = knowledgeConversationBase) {
+  return "knowledge-bases/" + base + "/conversations";
+}
+
+async function readKnowledgeConversations(earlier = false) {
+  const base = knowledgeConversationBase;
+  const version = knowledgeChatVersion;
+  const cursor = earlier ? "?before=" + knowledgeConversationBefore : "";
+  const result = await api(knowledgeConversationsPath(base) + cursor);
+  if (version !== knowledgeChatVersion) return;
+  knowledgeConversations = earlier ? knowledgeConversations.concat(result.items) : result.items;
+  knowledgeConversationBefore = result.next_before;
+  showKnowledgeConversations();
+}
+
+async function loadKnowledgeConversationBase() {
+  const base = $("#knowledge-base").value;
+  if (base === knowledgeConversationBase) {
+    updateKnowledgeScope();
+    return;
+  }
+  knowledgeConversationBase = base;
+  knowledgeConversations = [];
+  knowledgeConversationBefore = null;
+  resetKnowledgeConversation();
+  showKnowledgeConversations();
+  if (!base) return;
+  const version = knowledgeChatVersion;
+  loadingKnowledgeConversation = true;
+  updateKnowledgeScope();
+  try {
+    await readKnowledgeConversations();
+    if (version === knowledgeChatVersion && knowledgeConversations.length) {
+      await openKnowledgeConversation(String(knowledgeConversations[0].id));
+    }
+  } catch (e) {
+    if (version === knowledgeChatVersion) notify(e.message);
+  } finally {
+    if (version === knowledgeChatVersion) {
+      loadingKnowledgeConversation = false;
+      updateKnowledgeScope();
+    }
+  }
+}
+
+async function openKnowledgeConversation(id, earlier = false) {
+  if (!earlier) {
+    resetKnowledgeConversation();
+    if (!id) return;
+    knowledgeConversation = id;
+    $("#knowledge-conversation").value = id;
+  }
+  const version = knowledgeChatVersion;
+  const scroll = $("#knowledge-chat-scroll");
+  const scrollHeight = scroll.scrollHeight;
+  const scrollTop = scroll.scrollTop;
+  loadingKnowledgeConversation = true;
+  updateKnowledgeScope();
+  try {
+    const cursor = earlier ? "?before=" + knowledgeTurnBefore : "";
+    const page = await api(knowledgeConversationsPath() + "/" + id + "/turns" + cursor);
+    if (version !== knowledgeChatVersion) return;
+    const entries = page.items.map((turn) => {
+      const entry = makeKnowledgeTurn(turn.question, "ask");
+      showKnowledgeResult(entry.querySelector(".knowledge-response"), turn.result, "ask");
+      return entry;
+    });
+    $("#knowledge-results").prepend(...entries);
+    $("#knowledge-welcome").hidden = Boolean($("#knowledge-results").childElementCount);
+    knowledgeTurnBefore = page.next_before;
+    $("#knowledge-more-turns").hidden = !knowledgeTurnBefore;
+    if (earlier) scroll.scrollTop = scrollTop + scroll.scrollHeight - scrollHeight;
+    else scrollKnowledgeChat();
+  } catch (e) {
+    if (version === knowledgeChatVersion) notify(e.message);
+  } finally {
+    if (version === knowledgeChatVersion) {
+      loadingKnowledgeConversation = false;
+      updateKnowledgeScope();
+    }
+  }
 }
 
 function renderKnowledgeInline(text, matches) {
@@ -251,6 +358,30 @@ async function askKnowledgeStream(base, body, signal, onEvent) {
   }
 }
 
+function makeKnowledgeTurn(question, action) {
+  const entry = document.createElement("article");
+  entry.className = "knowledge-turn";
+  entry.innerHTML = '<div class="knowledge-user-message">' + esc(question) + '</div>' +
+    '<div class="knowledge-reply"><strong>' + (action === "ask" ? "知识助手" : "原文搜索") +
+    '</strong><div class="knowledge-response" role="status">正在处理…</div></div>';
+  return entry;
+}
+
+function showKnowledgeResult(response, result, action) {
+  response.innerHTML =
+    (result.started_from ? '<p class="knowledge-message-status">从问题识别的录音时间：' +
+      esc(result.started_from) + ' 至 ' + esc(result.started_before) + '（不含结束时间）</p>' : '') +
+    (result.answer ? '<div class="knowledge-answer">' + renderKnowledgeAnswer(result.answer, result.matches) + '</div>' : '') +
+    (result.error ? '<p class="knowledge-message-status">' + esc(result.error) + '</p>' : '') +
+    (result.matches.length ? '<details class="knowledge-evidence"' +
+      (action === "search" || !result.answer ? ' open' : '') + '><summary>引用原文 · ' +
+      result.matches.length + '</summary><ol>' + result.matches.map((match) =>
+        '<li>' + referenceButton(match.recording_id, match.start,
+          [match.task_name, match.start_time, duration(match.start)].filter(Boolean).join(" · ")) +
+        '<p>' + esc(match.text) + '</p></li>').join("") + '</ol></details>' :
+      (result.answer || result.error ? '' : '<p>当前知识库没有找到相关原文。</p>'));
+}
+
 function initKnowledge() {
   const archives = $("#knowledge-archives");
   $("#knowledge-refresh").onclick = () => loadKnowledgeSources();
@@ -262,9 +393,27 @@ function initKnowledge() {
     resetKnowledgeConversation();
     if (!$("#knowledge-question").disabled) $("#knowledge-question").focus();
   };
-  $("#knowledge-base").onchange = () => {
-    resetKnowledgeConversation();
-    updateKnowledgeScope();
+  $("#knowledge-base").onchange = loadKnowledgeConversationBase;
+  $("#knowledge-conversation").onchange = (event) => openKnowledgeConversation(event.target.value);
+  $("#knowledge-more-conversations").onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await readKnowledgeConversations(true);
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  $("#knowledge-more-turns").onclick = async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await openKnowledgeConversation(knowledgeConversation, true);
+    } finally {
+      button.disabled = false;
+    }
   };
   $("#knowledge-create").onsubmit = async (event) => {
     event.preventDefault();
@@ -274,7 +423,6 @@ function initKnowledge() {
       const created = await api("knowledge-bases", "POST", { name: $("#knowledge-name").value.trim() });
       $("#knowledge-name").value = "";
       $(".knowledge-create-panel").open = false;
-      resetKnowledgeConversation();
       await loadKnowledge(created.id);
     } catch (e) {
       $("#knowledge-status").textContent = e.message;
@@ -294,13 +442,9 @@ function initKnowledge() {
     const base = $("#knowledge-base").value;
     const input = $("#knowledge-question");
     const question = input.value.trim();
-    if (!base || !question || pendingKnowledgeTurn) return;
+    if (!base || !question || loadingKnowledgeConversation || pendingKnowledgeTurn) return;
     const action = event.submitter?.value || "ask";
-    const entry = document.createElement("article");
-    entry.className = "knowledge-turn";
-    entry.innerHTML = '<div class="knowledge-user-message">' + esc(question) + '</div>' +
-      '<div class="knowledge-reply"><strong>' + (action === "ask" ? "知识助手" : "原文搜索") +
-      '</strong><div class="knowledge-response" role="status">正在处理…</div></div>';
+    const entry = makeKnowledgeTurn(question, action);
     $("#knowledge-welcome").hidden = true;
     $("#knowledge-results").append(entry);
     input.value = "";
@@ -314,13 +458,22 @@ function initKnowledge() {
     let streamedText = "";
     if (controller) knowledgeStream = controller;
     try {
+      if (controller && !knowledgeConversation) {
+        const session = await api(knowledgeConversationsPath(base), "POST");
+        if (!entry.isConnected) return;
+        knowledgeConversation = String(session.id);
+      }
       const body = {
         question,
-        history: action === "ask" ? knowledgeHistory.slice(-4) : [],
         task_id: Number($("#knowledge-task").value) || null,
         date_from: $("#knowledge-from").value || null,
         date_to: $("#knowledge-to").value || null,
       };
+      if (controller) {
+        body.conversation_id = Number(knowledgeConversation);
+        body.request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+          (byte) => byte.toString(16).padStart(2, "0")).join("");
+      }
       const result = controller ? await askKnowledgeStream(base, body, controller.signal, (event) => {
         if (event.type === "routing") response.textContent = "正在判断是否需要检索知识库…";
         if (event.type === "searching") {
@@ -341,22 +494,12 @@ function initKnowledge() {
         }
       }) : await api("knowledge-bases/" + base + "/search", "POST", body);
       if (!entry.isConnected) return;
-      if (action === "ask" && result.answer && !result.error) {
-        knowledgeHistory.push({ question, answer: [...result.answer].slice(0, 2000).join("") });
-        knowledgeHistory = knowledgeHistory.slice(-4);
+      if (action === "ask" && result.answer && !result.error &&
+          !knowledgeConversations.some((item) => String(item.id) === knowledgeConversation)) {
+        knowledgeConversations.unshift({id: Number(knowledgeConversation), title: question});
+        showKnowledgeConversations();
       }
-      response.innerHTML =
-        (result.started_from ? '<p class="knowledge-message-status">从问题识别的录音时间：' +
-          esc(result.started_from) + ' 至 ' + esc(result.started_before) + '（不含结束时间）</p>' : '') +
-        (result.answer ? '<div class="knowledge-answer">' + renderKnowledgeAnswer(result.answer, result.matches) + '</div>' : '') +
-        (result.error ? '<p class="knowledge-message-status">' + esc(result.error) + '</p>' : '') +
-        (result.matches.length ? '<details class="knowledge-evidence"' +
-          (action === "search" || !result.answer ? ' open' : '') + '><summary>引用原文 · ' +
-          result.matches.length + '</summary><ol>' + result.matches.map((match) =>
-            '<li>' + referenceButton(match.recording_id, match.start,
-              [match.task_name, match.start_time, duration(match.start)].filter(Boolean).join(" · ")) +
-            '<p>' + esc(match.text) + '</p></li>').join("") + '</ol></details>' :
-          (result.answer || result.error ? '' : '<p>当前知识库没有找到相关原文。</p>'));
+      showKnowledgeResult(response, result, action);
     } catch (e) {
       if (!controller?.signal.aborted) {
         const message = document.createElement("p");

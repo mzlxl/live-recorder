@@ -48,6 +48,22 @@ def init():
                 embedding_model TEXT
             );
             CREATE INDEX IF NOT EXISTS knowledge_segments_recording ON knowledge_segments(recording_id);
+            CREATE TABLE IF NOT EXISTS knowledge_conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                knowledge_base_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_conversations_base
+                ON knowledge_conversations(knowledge_base_id, id);
+            CREATE TABLE IF NOT EXISTS knowledge_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL REFERENCES knowledge_conversations(id) ON DELETE CASCADE,
+                request_id TEXT,
+                question TEXT NOT NULL,
+                result TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(conversation_id, request_id)
+            );
+            CREATE INDEX IF NOT EXISTS knowledge_turns_conversation ON knowledge_turns(conversation_id, id);
             CREATE INDEX IF NOT EXISTS recordings_knowledge_base ON recordings(knowledge_base_id);
             CREATE TRIGGER IF NOT EXISTS knowledge_transcript_changed AFTER UPDATE ON transcripts
             WHEN old.status='completed' AND (new.status!='completed' OR old.paragraphs IS NOT new.paragraphs)
@@ -669,6 +685,57 @@ def answer_query(question, previous_question, history, settings):
         terms.lstrip("的").strip(),
     )
     return ("" if overview else terms), window
+
+
+def create_conversation(base_id):
+    with db._conn() as conn:
+        return conn.execute("INSERT INTO knowledge_conversations(knowledge_base_id) VALUES(?)", (base_id,)).lastrowid
+
+
+def conversations(base_id, before=None, limit=30):
+    with db._conn() as conn:
+        rows = conn.execute("""SELECT c.id, t.question AS title FROM knowledge_conversations c
+                               JOIN knowledge_turns t ON t.id=(
+                                   SELECT id FROM knowledge_turns WHERE conversation_id=c.id ORDER BY id LIMIT 1)
+                               WHERE c.knowledge_base_id=? AND (? IS NULL OR c.id<?)
+                               ORDER BY c.id DESC LIMIT ?""", (base_id, before, before, limit + 1)).fetchall()
+    items = [dict(row) for row in rows[:limit]]
+    return {"items": items, "next_before": items[-1]["id"] if len(rows) > limit else None}
+
+
+def conversation_turns(base_id, conversation_id, before=None, limit=30):
+    with db._conn() as conn:
+        if not conn.execute("SELECT 1 FROM knowledge_conversations WHERE id=? AND knowledge_base_id=?",
+                            (conversation_id, base_id)).fetchone():
+            return None
+        rows = conn.execute("""SELECT id, question, result, created_at FROM knowledge_turns
+                               WHERE conversation_id=? AND (? IS NULL OR id<?)
+                               ORDER BY id DESC LIMIT ?""", (conversation_id, before, before, limit + 1)).fetchall()
+    items = [{**dict(row), "result": json.loads(row["result"])} for row in reversed(rows[:limit])]
+    return {"items": items, "next_before": items[0]["id"] if len(rows) > limit else None}
+
+
+def saved_turn(conversation_id, request_id):
+    if request_id is None:
+        return None
+    with db._conn() as conn:
+        row = conn.execute("SELECT question, result FROM knowledge_turns WHERE conversation_id=? AND request_id=?",
+                           (conversation_id, request_id)).fetchone()
+    return (row["question"], json.loads(row["result"])) if row else None
+
+
+def save_turn(conversation_id, request_id, question, result, after_id):
+    """Only append against the context supplied to the model."""
+    with db._conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT max(id) FROM knowledge_turns WHERE conversation_id=?",
+                               (conversation_id,)).fetchone()[0]
+        if current != after_id:
+            return False
+        conn.execute("""INSERT INTO knowledge_turns(conversation_id,request_id,question,result,created_at)
+                        VALUES(?,?,?,?,?)""",
+                     (conversation_id, request_id, question, json.dumps(result, ensure_ascii=False), db.now_str()))
+        return True
 
 
 def answer_result(answer, rows, error):

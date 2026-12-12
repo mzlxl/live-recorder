@@ -2,6 +2,7 @@
 """FastAPI 入口：REST API + 前端静态页 + 产物静态服务。"""
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
@@ -479,6 +480,8 @@ class ChatTurn(BaseModel):
 
 class KnowledgeAsk(KnowledgeQuery):
     history: list[ChatTurn] = Field(default_factory=list, max_length=4)
+    conversation_id: PositiveInt | None = None
+    request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
 
 @app.get("/api/knowledge-model")
@@ -515,6 +518,26 @@ def api_knowledge_sources(base_id: int):
     return knowledge.sources(base_id)
 
 
+@app.get("/api/knowledge-bases/{base_id}/conversations")
+def api_knowledge_conversations(base_id: int, before: PositiveInt | None = None):
+    require_knowledge_base(base_id)
+    return knowledge.conversations(base_id, before)
+
+
+@app.post("/api/knowledge-bases/{base_id}/conversations", status_code=201)
+def api_create_knowledge_conversation(base_id: int):
+    require_knowledge_base(base_id)
+    return {"id": knowledge.create_conversation(base_id)}
+
+
+@app.get("/api/knowledge-bases/{base_id}/conversations/{conversation_id}/turns")
+def api_knowledge_turns(base_id: int, conversation_id: int, before: PositiveInt | None = None):
+    page = knowledge.conversation_turns(base_id, conversation_id, before)
+    if page is None:
+        raise HTTPException(404, "会话不存在")
+    return page
+
+
 @app.post("/api/knowledge-bases/{base_id}/sources/{rec_id}/retry")
 def api_retry_knowledge_source(base_id: int, rec_id: int):
     require_knowledge_base(base_id)
@@ -533,13 +556,49 @@ async def api_knowledge_search(base_id: int, body: KnowledgeQuery):
         return await run_in_threadpool(work)
 
 
+def prepare_knowledge_answer(base_id, body):
+    require_knowledge_base(base_id)
+    history = [turn.model_dump() for turn in body.history]
+    previous = body.previous_question
+    after_id = None
+    saved = None
+    if body.conversation_id is not None:
+        page = knowledge.conversation_turns(base_id, body.conversation_id, limit=4)
+        if page is None:
+            raise HTTPException(404, "会话不存在")
+        items = page["items"]
+        after_id = items[-1]["id"] if items else None
+        history = [{"question": turn["question"], "answer": turn["result"]["answer"][:2000]} for turn in items]
+        previous = ""
+        saved = knowledge.saved_turn(body.conversation_id, body.request_id)
+        if saved is not None and saved[0] != body.question:
+            raise HTTPException(409, "该消息标识已被其他问题使用")
+    previous = history[-1]["question"] if history else previous
+    return (base_id, body.question, previous.strip(), history), body.filters(), after_id, saved
+
+
+def finish_knowledge_answer(body, result, after_id):
+    if body.conversation_id is None or not result.get("answer") or result.get("error"):
+        return result
+    try:
+        if knowledge.save_turn(body.conversation_id, body.request_id, body.question, result, after_id):
+            return result
+        saved = knowledge.saved_turn(body.conversation_id, body.request_id)
+        if saved is not None and saved[0] == body.question:
+            return saved[1]
+        return {**result, "error": "会话在回答期间已更新，本轮未保存。请重新打开会话后重试。"}
+    except sqlite3.Error:
+        logging.exception("知识库问答保存失败")
+        return {**result, "error": "回答未保存到历史记录，请稍后重试。"}
+
+
 @app.post("/api/knowledge-bases/{base_id}/ask")
 async def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
     def work():
-        require_knowledge_base(base_id)
-        previous = body.history[-1].question if body.history else body.previous_question
-        return knowledge.ask(base_id, body.question, previous.strip(),
-                             [turn.model_dump() for turn in body.history], **body.filters())
+        args, filters, after_id, saved = prepare_knowledge_answer(base_id, body)
+        if saved is not None:
+            return saved[1]
+        return finish_knowledge_answer(body, knowledge.ask(*args, **filters), after_id)
 
     async with _ai_semaphore:
         return await run_in_threadpool(work)
@@ -547,21 +606,27 @@ async def api_knowledge_ask(base_id: int, body: KnowledgeAsk):
 
 @app.post("/api/knowledge-bases/{base_id}/ask/stream")
 async def api_knowledge_ask_stream(base_id: int, body: KnowledgeAsk):
-    def prepare():
-        require_knowledge_base(base_id)
-        previous = body.history[-1].question if body.history else body.previous_question
-        return knowledge.stream_answer(base_id, body.question, previous.strip(),
-                                       [turn.model_dump() for turn in body.history], **body.filters())
-
-    events = await run_in_threadpool(prepare)
+    args, filters, after_id, saved = await run_in_threadpool(prepare_knowledge_answer, base_id, body)
 
     async def generate():
+        if saved is not None:
+            yield json.dumps({**saved[1], "type": "complete"}, ensure_ascii=False) + "\n"
+            return
+        events = knowledge.stream_answer(*args, **filters)
         async with _ai_semaphore:
-            while True:
-                event = await run_in_threadpool(next, events, None)
-                if event is None:
-                    break
-                yield json.dumps(event, ensure_ascii=False) + "\n"
+            try:
+                while True:
+                    event = await run_in_threadpool(next, events, None)
+                    if event is None:
+                        break
+                    if event["type"] == "complete":
+                        result = {key: value for key, value in event.items() if key != "type"}
+                        result = await run_in_threadpool(finish_knowledge_answer, body, result, after_id)
+                        yield json.dumps({**result, "type": "complete"}, ensure_ascii=False) + "\n"
+                        break
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            finally:
+                events.close()
 
     return StreamingResponse(generate(), media_type="application/x-ndjson",
                              headers={"X-Accel-Buffering": "no"})

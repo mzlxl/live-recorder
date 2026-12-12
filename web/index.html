@@ -154,6 +154,11 @@
             <button type="button" class="choice" id="knowledge-base"></button>
             <button type="button" id="knowledge-reset"><i data-icon="plus"></i>新会话</button>
             <button type="button" id="knowledge-archives-open"><i data-icon="library"></i>归档场次</button>
+            <div class="knowledge-conversations">
+              <label for="knowledge-conversation">历史会话</label>
+              <select id="knowledge-conversation" disabled><option value="">暂无会话</option></select>
+              <button type="button" id="knowledge-more-conversations" hidden>加载更早会话</button>
+            </div>
             <details class="knowledge-create-panel">
               <summary>创建知识库</summary>
               <form id="knowledge-create">
@@ -170,6 +175,7 @@
               <span id="knowledge-model-status" role="status"></span>
             </header>
             <div class="knowledge-chat-scroll" id="knowledge-chat-scroll">
+              <button type="button" id="knowledge-more-turns" hidden>加载更早消息</button>
               <div class="knowledge-welcome" id="knowledge-welcome">
                 <span class="knowledge-assistant-mark"><i data-icon="audio"></i></span>
                 <h2>想聊点什么？</h2>
