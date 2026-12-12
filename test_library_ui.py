@@ -65,6 +65,33 @@ def verify_auth(page, url):
     sign_in(page, url)
 
 
+def verify_transcript_settings(page, url):
+    page.goto(url + "/#recordings")
+    trigger = page.locator("#transcript-engine")
+    dialog = page.get_by_role("dialog", name="转写设置")
+    default = dialog.get_by_label("默认引擎")
+    fallback = dialog.get_by_label("备用引擎")
+    save = dialog.get_by_role("button", name="保存转写设置")
+    trigger.click()
+    expect(default).to_have_value("siliconflow")
+    expect(fallback).to_have_value("local")
+    default.select_option("local")
+    save.click()
+    expect(dialog.get_by_role("alert")).to_have_text("默认和备用转写引擎不能相同")
+    fallback.select_option("siliconflow")
+    save.click()
+    expect(trigger).to_have_text("转写：自研本地")
+    trigger.click()
+    expect(fallback).to_have_value("siliconflow")
+    fallback.select_option("")
+    save.click()
+    expect(dialog).not_to_be_visible()
+    engine_endpoint = url + "/api/transcript-engine"
+    assert page.request.get(engine_endpoint).json()["fallback"] == ""
+    assert page.request.put(engine_endpoint, data={"engine": "", "fallback": "local"}).status == 422
+    assert page.request.put(engine_endpoint, data={"engine": "siliconflow", "fallback": "local"}).ok
+
+
 def verify(page, url, engine):
     task = db.create_task(engine, PROFILE)
     one, first_file = add_record(task)
@@ -80,6 +107,7 @@ def verify(page, url, engine):
     assert stats["remaining_storage_size"] == stats["remaining_audio_size"] + stats["transcript_size"]
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
+    verify_transcript_settings(page, url)
     page.goto(url + "/?settings=cleanup#recordings")
     policy = page.get_by_role("dialog", name="定时清理")
     expect(policy).to_be_visible()

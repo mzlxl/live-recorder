@@ -1,6 +1,5 @@
 """按块解码音频，单实例双线程 CPU 推理。仅启用轻量模式时加载依赖。"""
 import json
-import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -86,10 +85,7 @@ def recognize(db_path, rec_id, model_file, attempt=None, part_index=None, part_p
                 return
         finish("completed", json.dumps(result, ensure_ascii=False))
     except ModuleNotFoundError as exc:
-        finish("failed", error=f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试")
-    except Exception as exc:
-        logging.exception("录音 %s 轻量转写失败", rec_id)
-        finish("failed", error=str(exc))
+        raise RuntimeError(f"轻量转写缺少 {exc.name}，请安装 pywhispercpp 后重试") from exc
 
 
 if __name__ == "__main__":

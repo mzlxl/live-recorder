@@ -22,6 +22,93 @@ class TranscriptTests(unittest.TestCase):
         db.init_db()
         self.task = db.create_task("测试", "https://www.douyin.com/user/example")
         self.rec = db.create_recording(self.task)
+        pending = patch.object(transcription, "_pending_fallback", None)
+        pending.start()
+        self.addCleanup(pending.stop)
+
+    def test_fallback_resumes_same_part_when_resources_free(self):
+        knowledge.init()
+        path = Path(db.DB_PATH).with_name("sample.m4a")
+        path.write_bytes(b"audio")
+        db.finish_recording(self.rec, str(path), 620, path.stat().st_size)
+        db.upsert_part(self.rec, 0, str(path), 0, 620, path.stat().st_size)
+        db.queue_part_transcript(self.rec)
+        settings = {"api_key": "test", "base_url": "https://example.com", "model": "test"}
+        stopping = threading.Event()
+        requested = threading.Event()
+        requested.set()
+
+        def run_local(command, **options):
+            self.assertEqual(db.get_part_transcript(self.rec, 0)["processed"], 300)
+            state = db.get_part_transcript(self.rec, 0)
+            result = json.loads(state["paragraphs"]) + [[{"start": 300, "end": 620, "text": "备用"}]]
+            db.set_part_transcript_result(self.rec, 0, "completed", json.dumps(result), attempt=int(command[6]))
+            proc = unittest.mock.MagicMock()
+            proc.__enter__.return_value.poll.return_value = 0
+            proc.__enter__.return_value.returncode = 0
+            return proc
+
+        with patch.object(transcription.executor, "recording_requested", requested), \
+             patch.object(transcription.config, "transcript_backend", return_value=("sensevoice", "fixture")), \
+             patch.object(transcription.config, "siliconflow_settings", return_value=settings), \
+             patch.object(siliconflow, "_slice_part"), \
+             patch.object(siliconflow, "transcribe_file", side_effect=["主路", ValueError("云端中断")]) as cloud, \
+             patch.object(transcription.subprocess, "Popen", side_effect=run_local) as local, \
+             self.assertLogs(level="ERROR"):
+            transcription.dispatch(stopping)
+            local.assert_not_called()
+            self.assertEqual(db.get_part_transcript(self.rec, 0)["status"], "running")
+            requested.clear()
+            transcription.dispatch(stopping)
+            local.assert_called_once()
+            self.assertEqual(cloud.call_count, 2)
+            self.assertTrue(all(call.kwargs["retry"] is False for call in cloud.call_args_list))
+        final = db.get_transcript(self.rec)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual([g[0]["text"] for g in json.loads(final["paragraphs"])], ["主路", "备用"])
+        with db._conn() as c:
+            self.assertEqual([row[0] for row in c.execute("SELECT status FROM processing_attempts")], ["completed"])
+
+    def test_both_engines_fail_once_and_keep_existing_retry(self):
+        knowledge.init()
+        audio = Path(db.DB_PATH).with_name("sample.m4a")
+        audio.write_bytes(b"audio")
+        db.finish_recording(self.rec, str(audio), 20, audio.stat().st_size)
+        stopping = threading.Event()
+        with patch.object(transcription.config, "transcript_backend", return_value=("desktop", None)), \
+             patch.object(siliconflow, "recognize", side_effect=ValueError("云端中断")) as cloud, \
+             patch.object(transcription, "recognize", side_effect=ValueError("本地中断")) as local, \
+             self.assertLogs(level="ERROR"):
+            transcription.dispatch(stopping)
+            cloud.assert_called_once()
+            local.assert_called_once()
+        final = db.get_transcript(self.rec)
+        self.assertEqual(final["status"], "failed")
+        self.assertIn("硅基流动：云端中断；自研本地：本地中断", final["error"])
+        self.assertTrue(processing.retry(self.rec, "transcript"))
+
+    def test_local_primary_falls_back_to_cloud_and_empty_backup_stops(self):
+        db.finish_recording(self.rec, "sample.m4a", 20, 40)
+        db.set_settings({"transcription_engine": "local", "transcription_fallback": "siliconflow"})
+        stopping = threading.Event()
+
+        def complete_cloud(rec_id, stopping, check, attempt, retry):
+            db.set_transcript_result(rec_id, "completed", "[]", attempt=attempt)
+
+        with patch.object(transcription.config, "transcript_backend", return_value=("desktop", None)), \
+             patch.object(transcription, "recognize", side_effect=ValueError("本地中断")), \
+             patch.object(siliconflow, "recognize", side_effect=complete_cloud) as cloud, \
+             self.assertLogs(level="ERROR"):
+            transcription.dispatch(stopping)
+            self.assertEqual(db.get_transcript(self.rec)["status"], "completed")
+            cloud.assert_called_once()
+
+            other = db.create_recording(self.task)
+            db.finish_recording(other, "sample.m4a", 20, 40)
+            db.set_setting("transcription_fallback", "")
+            transcription.dispatch(stopping)
+            self.assertEqual(db.get_transcript(other)["status"], "failed")
+            cloud.assert_called_once()
 
     def test_cloud_retries_tls_eof_but_not_rejected_credentials(self):
         path = Path(db.DB_PATH).with_name("sample.m4a")
@@ -92,7 +179,7 @@ class TranscriptTests(unittest.TestCase):
         db.finish_recording(self.rec, "missing.m4a", 10, 2)
         stopping = threading.Event()
         job = db.claim_transcript()
-        with patch.object(transcription, "current_engine", return_value="local"), \
+        with patch.object(transcription, "engine_settings", return_value=("local", "")), \
              patch.object(transcription.config, "transcript_backend", return_value=("desktop", None)), \
              patch.object(db, "claim_transcript", return_value=job), \
              self.assertLogs(level="ERROR"):

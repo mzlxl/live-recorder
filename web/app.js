@@ -107,31 +107,54 @@ async function api(path, method = "GET", data) {
   }
   return result;
 }
-const engineLabels = { siliconflow: "转写：硅基流动", local: "转写：本地模型" };
-let transcriptEngine = "siliconflow";
+const engineLabels = { siliconflow: "硅基流动", local: "自研本地" };
+function displayTranscriptEngine(info) {
+  const btn = $("#transcript-engine");
+  btn.textContent = "转写：" + engineLabels[info.engine];
+  btn.title = "备用：" + (engineLabels[info.fallback] || "无备用");
+  if (info.siliconflow_ready === false && [info.engine, info.fallback].includes("siliconflow")) {
+    btn.title += " · 硅基流动 API Key 未配置";
+  }
+}
 async function loadTranscriptEngine() {
   try {
-    const info = await api("transcript-engine");
-    transcriptEngine = info.engine;
-    const btn = $("#transcript-engine");
-    btn.textContent = engineLabels[info.engine] || engineLabels.siliconflow;
-    if (!info.siliconflow_ready && info.engine === "siliconflow") btn.title = "硅基流动 API Key 未配置";
+    displayTranscriptEngine(await api("transcript-engine"));
   } catch (e) {
     /* 引擎信息加载失败不影响主流程 */
   }
 }
-async function toggleTranscriptEngine() {
-  const next = transcriptEngine === "siliconflow" ? "local" : "siliconflow";
+$("#transcript-engine")?.addEventListener("click", async () => {
   try {
-    await api("transcript-engine", "PUT", { engine: next });
-    transcriptEngine = next;
-    $("#transcript-engine").textContent = engineLabels[next];
-    notify(next === "siliconflow" ? "已切换为硅基流动云端转写" : "已切换为本地模型转写");
+    const info = await api("transcript-engine");
+    $("#transcript-primary").value = info.engine;
+    $("#transcript-fallback").value = info.fallback || "";
+    $("#transcript-settings-error").hidden = true;
+    $("#transcript-settings").showModal();
   } catch (e) {
     notify(e.message);
   }
-}
-$("#transcript-engine")?.addEventListener("click", toggleTranscriptEngine);
+});
+$("#transcript-settings-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  const error = $("#transcript-settings-error");
+  error.hidden = true;
+  button.disabled = true;
+  try {
+    await api("transcript-engine", "PUT", {
+      engine: $("#transcript-primary").value,
+      fallback: $("#transcript-fallback").value,
+    });
+    $("#transcript-settings").close();
+    notify("转写设置已保存");
+    await loadTranscriptEngine();
+  } catch (e) {
+    error.textContent = e.message;
+    error.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+};
 
 $("#btn-logout").addEventListener("click", async () => {
   try {
@@ -225,13 +248,12 @@ function recordMetaLines(r, transcript = r, includeEnd = false) {
       esc(r.end_time) + "</span>");
   }
   if (includeEnd) {
-    const engineLabels = { siliconflow: "硅基流动", local: "本地模型" };
     if (r.transcript_engine) {
-      parts.push('<span class="meta-line"><span class="meta-label">沉淀方式</span>' +
+      parts.push('<span class="meta-line"><span class="meta-label">转写方式</span>' +
         esc(engineLabels[r.transcript_engine] || r.transcript_engine) + "</span>");
     }
     if (Number(r.transcript_seconds) > 0) {
-      parts.push('<span class="meta-line"><span class="meta-label">沉淀耗时</span>' +
+      parts.push('<span class="meta-line"><span class="meta-label">转写耗时</span>' +
         esc(duration(r.transcript_seconds)) + "</span>");
     }
   }

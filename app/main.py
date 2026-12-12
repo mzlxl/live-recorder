@@ -416,14 +416,16 @@ def api_retry_processing(rec_id: int, stage: str):
 
 class TranscriptEngineIn(BaseModel):
     engine: str
+    fallback: Optional[str] = None
 
 
 @app.get("/api/transcript-engine")
 def api_transcript_engine():
-    engine = transcription.current_engine()
+    engine, fallback = transcription.engine_settings()
     return {
         "engine": engine,
-        "options": ["siliconflow", "local"],
+        "fallback": fallback,
+        "options": list(transcription.ENGINE_LABELS),
         "siliconflow_ready": bool(config.siliconflow_settings()["api_key"]),
         "model": config.SILICONFLOW_MODEL,
     }
@@ -431,10 +433,19 @@ def api_transcript_engine():
 
 @app.put("/api/transcript-engine")
 def api_save_transcript_engine(body: TranscriptEngineIn):
-    if body.engine not in ("siliconflow", "local"):
-        raise HTTPException(422, "转录引擎只能是 siliconflow 或 local")
-    db.set_setting("transcription_engine", body.engine)
-    return {"ok": True, "engine": body.engine}
+    if body.engine not in transcription.ENGINE_LABELS:
+        raise HTTPException(422, "请选择默认转写引擎")
+    fallback = body.fallback or ""
+    if "fallback" not in body.model_fields_set:
+        current, fallback = transcription.engine_settings()
+        if fallback == body.engine:
+            fallback = current
+    if fallback and fallback not in transcription.ENGINE_LABELS:
+        raise HTTPException(422, "备用转写引擎无效")
+    if fallback == body.engine:
+        raise HTTPException(422, "默认和备用转写引擎不能相同")
+    db.set_settings({"transcription_engine": body.engine, "transcription_fallback": fallback})
+    return {"ok": True, "engine": body.engine, "fallback": fallback}
 
 
 class KnowledgeBaseIn(BaseModel):

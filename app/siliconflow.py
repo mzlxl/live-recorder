@@ -75,7 +75,7 @@ def _timed_paragraphs(text, start, duration):
     return groups
 
 
-def transcribe_file(path, settings, timeout=75, check=None):
+def transcribe_file(path, settings, timeout=75, check=None, retry=True):
     """调用硅基流动转录单个音频文件，返回识别文本。"""
     url = settings["base_url"].rstrip("/") + "/audio/transcriptions"
     boundary = "----recorder" + uuid.uuid4().hex
@@ -97,7 +97,7 @@ def transcribe_file(path, settings, timeout=75, check=None):
         headers={"Authorization": "Bearer " + settings["api_key"],
                  "Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    for delay in (2, 4, 0):
+    for delay in ((2, 4, 0) if retry else (0,)):
         if check:
             check()
         try:
@@ -132,7 +132,7 @@ def _slice_part(file_path, offset, duration, target):
         raise ValueError("音频分片失败：" + result.stderr.strip()[-200:])
 
 
-def _recognize_ranges(ranges, state, stopping, check, checkpoint):
+def _recognize_ranges(ranges, state, stopping, check, checkpoint, retry):
     settings = config.siliconflow_settings()
     if not settings["api_key"]:
         raise ValueError("未配置硅基流动 API Key：请设置 RECORDER_SILICONFLOW_API_KEY 或 .model-settings.json 的 api_key")
@@ -160,7 +160,7 @@ def _recognize_ranges(ranges, state, stopping, check, checkpoint):
                 if source_offset is not None or offset != start or span < duration or os.path.getsize(path) >= UPLOAD_BYTES:
                     chunk = os.path.join(tmp, "chunk.m4a")
                     _slice_part(path, (source_offset or 0) + (offset - start), span, chunk)
-                text = transcribe_file(chunk, settings, check=keep_running)
+                text = transcribe_file(chunk, settings, check=keep_running, retry=retry)
                 keep_running()
                 result.extend(_timed_paragraphs(text, offset, span))
                 offset = processed = min(offset + span, end)
@@ -169,14 +169,14 @@ def _recognize_ranges(ranges, state, stopping, check, checkpoint):
     return result
 
 
-def recognize_part(job, stopping, check=None):
+def recognize_part(job, stopping, check=None, retry=True):
     rec_id, index, attempt = job["recording_id"], job["part_index"], job["attempt"]
     ranges = [(job["part_path"], None, 0, float(job["part_duration"]))]
     return _recognize_ranges(ranges, job, stopping, check,
-                             lambda progress, payload: db.checkpoint_part(rec_id, index, progress, payload, attempt))
+                             lambda progress, payload: db.checkpoint_part(rec_id, index, progress, payload, attempt), retry)
 
 
-def recognize(rec_id, stopping, check=None, attempt=None):
+def recognize(rec_id, stopping, check=None, attempt=None, retry=True):
     """逐分片转录并写入 SQLite 断点，兼容没有录音分段的历史数据。"""
     record = db.get_recording(rec_id)
     if not record:
@@ -192,6 +192,6 @@ def recognize(rec_id, stopping, check=None, attempt=None):
     if not ranges:
         ranges.append((record["file_path"], None, 0, float(record["duration"] or 0)))
     result = _recognize_ranges(ranges, db.get_transcript(rec_id), stopping, check,
-                               lambda progress, payload: db.checkpoint(rec_id, progress, payload, attempt))
+                               lambda progress, payload: db.checkpoint(rec_id, progress, payload, attempt), retry)
     db.set_transcript_result(rec_id, "completed", json.dumps(result, ensure_ascii=False), attempt=attempt)
     return result

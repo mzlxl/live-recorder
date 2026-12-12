@@ -113,7 +113,7 @@
               ><button type="button" class="choice" id="filter-task" aria-label="按任务筛选">
                 全部任务</button
               ><button type="button" id="bulk-toggle" aria-pressed="false">批量管理</button
-              ><button type="button" class="choice" id="transcript-engine" title="切换转写引擎（影响后续转录任务）">
+              ><button type="button" class="choice" id="transcript-engine" aria-haspopup="dialog" aria-controls="transcript-settings">
                 转写：硅基流动</button
               ><button data-action="folder">打开目录</button
               ><button data-action="refresh" aria-label="刷新资料库">
@@ -269,6 +269,36 @@
         <footer>
           <button type="button" data-close>取消</button
           ><button class="primary" type="submit">保存任务</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="transcript-settings" aria-labelledby="transcript-settings-title">
+      <form id="transcript-settings-form">
+        <header>
+          <h2 id="transcript-settings-title">转写设置</h2>
+          <button class="close" data-close type="button" aria-label="关闭"><i data-icon="close"></i></button>
+        </header>
+        <div class="form-body">
+          <div class="pair">
+            <label>默认引擎
+              <select id="transcript-primary" required>
+                <option value="siliconflow">硅基流动</option>
+                <option value="local">自研本地</option>
+              </select>
+            </label>
+            <label>备用引擎
+              <select id="transcript-fallback">
+                <option value="">无备用</option>
+                <option value="siliconflow">硅基流动</option>
+                <option value="local">自研本地</option>
+              </select>
+            </label>
+          </div>
+          <p id="transcript-settings-error" class="error" role="alert" hidden></p>
+        </div>
+        <footer>
+          <button data-close type="button">取消</button>
+          <button type="submit" class="primary">保存转写设置</button>
         </footer>
       </form>
     </dialog>

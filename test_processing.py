@@ -255,7 +255,7 @@ class ProcessingTests(unittest.TestCase):
             patch.object(executor, "recording_requested", threading.Event()),
             patch.object(processing, "dispatch", check_save),
             patch.object(config, "transcript_backend", return_value=("whisper_cpp", "fixture")),
-            patch.object(transcription, "current_engine", return_value="local"),
+            patch.object(transcription, "engine_settings", return_value=("local", "")),
             patch.object(transcription, "process", transcribe),
             patch.object(db, "claim_transcript", return_value={"recording_id": 99}),
         ):

@@ -496,9 +496,19 @@ def get_setting(key, default=""):
 
 
 def set_setting(key, value):
+    set_settings({key: value})
+
+
+def get_settings(keys):
     with _conn() as c:
-        c.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  (key, value))
+        placeholders = ",".join("?" for _ in keys)
+        return dict(c.execute(f"SELECT key,value FROM app_settings WHERE key IN ({placeholders})", keys))
+
+
+def set_settings(settings):
+    with _conn() as c:
+        c.executemany("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      settings.items())
 
 
 def finish_recording(rec_id, file_path, duration, file_size, status="completed", error="", attempt=None):
@@ -569,6 +579,14 @@ def claim_transcript(engine=None):
                 c.execute("UPDATE recordings SET transcript_engine=? WHERE id=?", (engine, row[0]))
             c.execute("UPDATE transcripts SET status='running' WHERE recording_id=?", (row[0],))
             return {**dict(row), "attempt": attempt}
+
+
+def mark_transcript_engine(rec_id, attempt, engine):
+    with _conn() as c:
+        return c.execute("""UPDATE recordings SET transcript_engine=? WHERE id=?
+                            AND EXISTS(SELECT 1 FROM processing_attempts
+                                       WHERE id=? AND recording_id=? AND stage='transcript' AND status='running')""",
+                         (engine, rec_id, attempt, rec_id)).rowcount == 1
 
 
 def transcript_metrics(paragraphs):

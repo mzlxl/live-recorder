@@ -37,14 +37,16 @@ a {
   text-decoration: none;
 }
 button,
-input {
+input,
+select {
   font: inherit;
 }
 button {
   cursor: pointer;
 }
 button,
-input {
+input,
+select {
   background: var(--paper);
   color: var(--ink);
   border: 1px solid #cdd5e0;

@@ -1,6 +1,5 @@
 """SenseVoice int8 ONNX 按块解码，CPU 推理。仅启用轻量模式时加载依赖。"""
 import json
-import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -121,10 +120,7 @@ def recognize(db_path, rec_id, model_dir, attempt=None, part_index=None, part_pa
                 return
         finish("completed", json.dumps(result, ensure_ascii=False))
     except ModuleNotFoundError as exc:
-        finish("failed", error=f"轻量转写缺少 {exc.name}，请安装 sherpa-onnx 后重试")
-    except Exception as exc:
-        logging.exception("录音 %s SenseVoice 转写失败", rec_id)
-        finish("failed", error=str(exc))
+        raise RuntimeError(f"轻量转写缺少 {exc.name}，请安装 sherpa-onnx 后重试") from exc
 
 
 if __name__ == "__main__":
