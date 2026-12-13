@@ -2,6 +2,7 @@
 """全局配置。"""
 import os
 import platform
+import re
 import shutil
 from pathlib import Path
 
@@ -54,6 +55,21 @@ PART_SECONDS = max(60, int(os.environ.get("RECORDER_PART_SECONDS", "3600")))
 SILICONFLOW_BASE_URL = os.environ.get("RECORDER_SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
 SILICONFLOW_API_KEY = os.environ.get("RECORDER_SILICONFLOW_API_KEY", "")
 SILICONFLOW_MODEL = os.environ.get("RECORDER_SILICONFLOW_MODEL", "FunAudioLLM/SenseVoiceSmall")
+GROQ_MODEL = "whisper-large-v3-turbo"
+CLOUDFLARE_ASR_MODEL = "@cf/openai/whisper-large-v3-turbo"
+
+
+def groq_settings():
+    return {"base_url": "https://api.groq.com/openai/v1", "model": GROQ_MODEL,
+            "api_key": (os.environ.get("RECORDER_GROQ_API_KEY") or os.environ.get("GROQ_API_KEY", "")).strip()}
+
+
+def cloudflare_asr_settings():
+    account = os.environ.get("RECORDER_CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.environ.get("RECORDER_CLOUDFLARE_API_TOKEN", "").strip()
+    valid_account = re.fullmatch(r"[0-9a-fA-F]{32}", account)
+    return {"url": f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CLOUDFLARE_ASR_MODEL}",
+            "api_key": token if valid_account else ""}
 
 
 def siliconflow_settings():

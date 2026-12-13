@@ -18,7 +18,9 @@ from app import db, executor, worker
 from app.recorder import detect_ffmpeg
 
 
-ENGINE_LABELS = {"siliconflow": "硅基流动", "local": "自研本地"}
+CLOUD_ENGINES = ("siliconflow", "groq", "cloudflare")
+ENGINE_LABELS = {"siliconflow": "硅基流动", "local": "自研本地", "groq": "Groq",
+                 "cloudflare": "Cloudflare Whisper"}
 _pending_fallback = None
 
 # 两种推理后端共用字典。历史文稿在 API 读取时使用同一转换。
@@ -154,12 +156,12 @@ def process(job, model_file, stopping, backend="whisper_cpp", fallback=None, pri
     try:
         if stopping.is_set():
             raise InterruptedError
-        if backend == "siliconflow":
+        if backend in CLOUD_ENGINES:
             from app import siliconflow
             if part_index is None:
-                siliconflow.recognize(rec_id, stopping, check, attempt=attempt, retry=not fallback)
+                siliconflow.recognize(rec_id, stopping, check, attempt=attempt, retry=not fallback, provider=backend)
             else:
-                result = siliconflow.recognize_part(job, stopping, check, retry=not fallback)
+                result = siliconflow.recognize_part(job, stopping, check, retry=not fallback, provider=backend)
                 finish("completed", json.dumps(result, ensure_ascii=False))
         elif model_file:
             module = "app.sensevoice" if backend == "sensevoice" else "app.whisper_cpp"
@@ -203,7 +205,7 @@ def process(job, model_file, stopping, backend="whisper_cpp", fallback=None, pri
         finish("queued")
     except Exception as exc:
         logging.exception("录音 %s 转写失败", rec_id)
-        engine = "siliconflow" if backend == "siliconflow" else "local"
+        engine = backend if backend in CLOUD_ENGINES else "local"
         error = f"{ENGINE_LABELS[engine]}：{exc}"
         if fallback:
             return (job, fallback, error)
@@ -220,7 +222,7 @@ def engine_settings():
 
 
 def _dispatch_engine(engine, stopping, fallback="", pending=None):
-    backend, model_file = ("siliconflow", None) if engine == "siliconflow" else config.transcript_backend()
+    backend, model_file = (engine, None) if engine in CLOUD_ENGINES else config.transcript_backend()
     needs_slot = engine == "local" and backend != "desktop"
     if needs_slot and (executor.recording_requested.is_set() or not executor.low_memory_slot.acquire(timeout=0.5)):
         return pending

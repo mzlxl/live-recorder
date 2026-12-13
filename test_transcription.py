@@ -92,7 +92,7 @@ class TranscriptTests(unittest.TestCase):
         db.set_settings({"transcription_engine": "local", "transcription_fallback": "siliconflow"})
         stopping = threading.Event()
 
-        def complete_cloud(rec_id, stopping, check, attempt, retry):
+        def complete_cloud(rec_id, stopping, check, attempt, retry, provider):
             db.set_transcript_result(rec_id, "completed", "[]", attempt=attempt)
 
         with patch.object(transcription.config, "transcript_backend", return_value=("desktop", None)), \
@@ -109,6 +109,116 @@ class TranscriptTests(unittest.TestCase):
             transcription.dispatch(stopping)
             self.assertEqual(db.get_transcript(other)["status"], "failed")
             cloud.assert_called_once()
+
+    def test_groq_backup_reuses_cloud_checkpoint(self):
+        path = Path(db.DB_PATH).with_name("sample.m4a")
+        path.write_bytes(b"audio")
+        db.finish_recording(self.rec, str(path), 620, path.stat().st_size)
+        db.upsert_part(self.rec, 0, str(path), 0, 620, path.stat().st_size)
+        db.queue_part_transcript(self.rec)
+        db.set_settings({"transcription_engine": "siliconflow", "transcription_fallback": "groq"})
+        requests = []
+
+        def upload(req, timeout):
+            groq = req.full_url.startswith("https://api.groq.com/")
+            requests.append(groq)
+            if not groq and len(requests) == 2:
+                raise HTTPError(req.full_url, 403, "denied", {}, None)
+            if groq:
+                self.assertEqual(req.full_url, "https://api.groq.com/openai/v1/audio/transcriptions")
+                self.assertEqual(req.get_header("Authorization"), "Bearer groq-fixture")
+                self.assertIn(b"whisper-large-v3-turbo", req.data)
+            response = unittest.mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(
+                {"text": "备用" if groq else "主路"}).encode()
+            return response
+
+        with patch.dict(os.environ, {"RECORDER_GROQ_API_KEY": "groq-fixture"}), \
+             patch.object(transcription.config, "siliconflow_settings",
+                          return_value={"api_key": "sf-fixture", "base_url": "https://example.com", "model": "test"}), \
+             patch.object(siliconflow, "_slice_part", side_effect=lambda *args: Path(args[-1]).write_bytes(b"audio")) as cuts, \
+             patch("urllib.request.urlopen", side_effect=upload), self.assertLogs(level="ERROR"):
+            transcription.dispatch(threading.Event())
+        self.assertEqual(requests, [False, False, True, True])
+        self.assertEqual([call.args[1:3] for call in cuts.call_args_list], [(0, 300), (300, 300), (300, 300), (600, 20)])
+        final = db.get_transcript(self.rec)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual([g[0]["text"] for g in json.loads(final["paragraphs"])], ["主路", "备用", "备用"])
+        self.assertEqual(db.get_recording(self.rec)["transcript_engine"], "groq")
+
+    def test_groq_cannot_be_selected_without_a_key(self):
+        from fastapi import HTTPException
+        from app.main import TranscriptEngineIn, api_save_transcript_engine
+
+        body = TranscriptEngineIn(engine="siliconflow", fallback="groq")
+        with patch.dict(os.environ, {"RECORDER_GROQ_API_KEY": "", "GROQ_API_KEY": ""}):
+            with self.assertRaises(HTTPException) as error:
+                api_save_transcript_engine(body)
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(transcription.engine_settings(), ("siliconflow", "local"))
+
+    def test_cloudflare_backup_reuses_checkpoint_and_provider_timestamps(self):
+        path = Path(db.DB_PATH).with_name("sample.m4a")
+        path.write_bytes(b"audio")
+        db.finish_recording(self.rec, str(path), 130, path.stat().st_size)
+        db.upsert_part(self.rec, 0, str(path), 0, 130, path.stat().st_size)
+        db.queue_part_transcript(self.rec)
+        db.set_settings({"transcription_engine": "siliconflow", "transcription_fallback": "cloudflare"})
+        account = "a" * 32
+
+        def fake_upload(req, timeout):
+            if req.full_url.startswith("https://example.com/"):
+                raise HTTPError(req.full_url, 403, "denied", {}, None)
+            self.assertEqual(req.full_url,
+                             f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/@cf/openai/whisper-large-v3-turbo")
+            self.assertEqual(req.get_header("Authorization"), "Bearer cf-fixture")
+            self.assertEqual(json.loads(req.data), {"audio": "YXVkaW8=", "language": "zh", "task": "transcribe"})
+            response = unittest.mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps({
+                "success": True, "result": {"text": "备用", "segments": [{"start": 1, "end": 2, "text": "备用"}]},
+            }).encode()
+            return response
+
+        def slice_audio(source, offset, duration, target):
+            Path(target).write_bytes(b"audio")
+
+        with patch.dict(os.environ, {"RECORDER_CLOUDFLARE_ACCOUNT_ID": account,
+                                     "RECORDER_CLOUDFLARE_API_TOKEN": "cf-fixture"}), \
+             patch.object(transcription.config, "siliconflow_settings",
+                          return_value={"api_key": "sf-fixture", "base_url": "https://example.com", "model": "test"}), \
+             patch.object(siliconflow, "_slice_part", side_effect=slice_audio) as slices, \
+             patch("urllib.request.urlopen", side_effect=fake_upload), self.assertLogs(level="ERROR"):
+            job = db.claim_transcript("siliconflow")
+            prior = [[{"start": 0, "end": 30, "text": "主路"}]]
+            self.assertTrue(db.checkpoint_part(self.rec, 0, 30, json.dumps(prior), job["attempt"]))
+            # Dispatch uses the same claim, as if the first slice of this part already succeeded.
+            with patch.object(db, "claim_transcript", return_value={**job, "processed": 30,
+                                                                   "paragraphs": json.dumps(prior)}):
+                transcription.dispatch(threading.Event())
+        self.assertEqual([(call.args[1], call.args[2], Path(call.args[3]).suffix) for call in slices.call_args_list],
+                         [(30, 100, ".m4a"), (30, 60, ".mp3"), (90, 40, ".mp3")])
+        final = db.get_transcript(self.rec)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(json.loads(final["paragraphs"]), prior + [
+            [{"start": 31, "end": 32, "text": "备用"}], [{"start": 91, "end": 92, "text": "备用"}],
+        ])
+        self.assertEqual(db.get_recording(self.rec)["transcript_engine"], "cloudflare")
+
+    def test_cloudflare_requires_credentials_and_does_not_expose_them(self):
+        from fastapi import HTTPException
+        from app.main import TranscriptEngineIn, api_save_transcript_engine, api_transcript_engine
+
+        with patch.dict(os.environ, {"RECORDER_CLOUDFLARE_ACCOUNT_ID": "invalid",
+                                     "RECORDER_CLOUDFLARE_API_TOKEN": "cf-fixture"}):
+            self.assertFalse(api_transcript_engine()["cloudflare_ready"])
+            with self.assertRaises(HTTPException) as error:
+                api_save_transcript_engine(TranscriptEngineIn(engine="siliconflow", fallback="cloudflare"))
+            self.assertEqual(error.exception.status_code, 422)
+        with patch.dict(os.environ, {"RECORDER_CLOUDFLARE_ACCOUNT_ID": "a" * 32,
+                                     "RECORDER_CLOUDFLARE_API_TOKEN": "cf-fixture"}):
+            data = api_transcript_engine()
+            self.assertTrue(data["cloudflare_ready"])
+            self.assertNotIn("cf-fixture", str(data))
 
     def test_cloud_retries_tls_eof_but_not_rejected_credentials(self):
         path = Path(db.DB_PATH).with_name("sample.m4a")

@@ -107,7 +107,8 @@ async function api(path, method = "GET", data) {
   }
   return result;
 }
-const engineLabels = { siliconflow: "硅基流动", local: "自研本地" };
+const engineLabels = { siliconflow: "硅基流动", local: "自研本地", groq: "Groq",
+  cloudflare: "Cloudflare Whisper" };
 function displayTranscriptEngine(info) {
   const btn = $("#transcript-engine");
   btn.textContent = "转写：" + engineLabels[info.engine];
@@ -128,6 +129,14 @@ $("#transcript-engine")?.addEventListener("click", async () => {
     const info = await api("transcript-engine");
     $("#transcript-primary").value = info.engine;
     $("#transcript-fallback").value = info.fallback || "";
+    for (const engine of ["groq", "cloudflare"]) {
+      const ready = info[engine + "_ready"];
+      for (const id of ["transcript-primary", "transcript-fallback"]) {
+        const option = $(`#${id} option[value="${engine}"]`);
+        option.textContent = engineLabels[engine] + (ready ? "" : "（未配置凭据）");
+        option.disabled = !ready;
+      }
+    }
     $("#transcript-settings-error").hidden = true;
     $("#transcript-settings").showModal();
   } catch (e) {

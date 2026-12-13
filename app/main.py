@@ -420,14 +420,23 @@ class TranscriptEngineIn(BaseModel):
     fallback: Optional[str] = None
 
 
+def transcript_cloud_readiness():
+    return {
+        "groq": bool(config.groq_settings()["api_key"]),
+        "cloudflare": bool(config.cloudflare_asr_settings()["api_key"]),
+    }
+
+
 @app.get("/api/transcript-engine")
 def api_transcript_engine():
     engine, fallback = transcription.engine_settings()
+    readiness = transcript_cloud_readiness()
     return {
         "engine": engine,
         "fallback": fallback,
         "options": list(transcription.ENGINE_LABELS),
         "siliconflow_ready": bool(config.siliconflow_settings()["api_key"]),
+        **{f"{name}_ready": ready for name, ready in readiness.items()},
         "model": config.SILICONFLOW_MODEL,
     }
 
@@ -445,6 +454,9 @@ def api_save_transcript_engine(body: TranscriptEngineIn):
         raise HTTPException(422, "备用转写引擎无效")
     if fallback == body.engine:
         raise HTTPException(422, "默认和备用转写引擎不能相同")
+    for name, ready in transcript_cloud_readiness().items():
+        if name in (body.engine, fallback) and not ready:
+            raise HTTPException(422, f"服务端未完整配置 {transcription.ENGINE_LABELS[name]} 凭据")
     db.set_settings({"transcription_engine": body.engine, "transcription_fallback": fallback})
     return {"ok": True, "engine": body.engine, "fallback": fallback}
 

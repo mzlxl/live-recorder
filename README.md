@@ -139,6 +139,8 @@ python run.py
 
 - 硅基流动使用 OpenAI 兼容的 `/v1/audio/transcriptions` 接口和 `FunAudioLLM/SenseVoiceSmall` 模型。录音封存后，云端转写按最多 5 分钟的音频片上传。长音频使用临时压缩副本，每片成功后写入断点。没有可立即切换的备用时，云端临时断连会有限次重试。分段失败后可从断点续跑。云端不返回时间戳，逐句回听采用每片内按字数分配的近似时间。
 - 配置 Key：在部署目录 `.env` 设置 `RECORDER_SILICONFLOW_API_KEY`，或在 `.model-settings.json` 中把 `base_url` 指向硅基流动并填写 `api_key`。专用环境变量优先；仅当 `.model-settings.json` 的 `base_url` 含 `siliconflow` 时复用其 Key，避免用错其他服务的凭证。可选 `RECORDER_SILICONFLOW_MODEL` 改模型，`RECORDER_PART_SECONDS` 改分片秒数（默认 3600）。
+- Groq 使用官方转写接口和 `whisper-large-v3-turbo`，复用最多 5 分钟的音频分片和转写断点。将专用 Key 写入部署目录 `.env` 的 `RECORDER_GROQ_API_KEY` 并重建容器，随后可在「转写」设置中选择 Groq。免费档单次上传小于 25 MB，并受账号的音频时长和调用速率限制。
+- Cloudflare 使用 Workers AI 的 Whisper Large v3 Turbo。创建 Workers AI API Token 后，在部署目录 `.env` 中设置 `RECORDER_CLOUDFLARE_ACCOUNT_ID` 和 `RECORDER_CLOUDFLARE_API_TOKEN`，重建容器后即可在「转写」设置中选择。Cloudflare 使用最长 1 分钟的 MP3 分片，优先使用服务返回的时间戳。
 - 初始默认引擎为硅基流动，备用为自研本地。默认必须选择，备用可设为「无备用」，两者必须不同。默认引擎失败后在本次处理内尝试备用。Linux 本地转写优先让录制使用资源，资源释放后直接跑备用。两路均失败时进入原有定时补偿。
 - 分片随录音一并删除（含「仅保留文稿」归档）；分片生成失败时云端转录会自动回退到整体文件现切。
 
