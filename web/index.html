@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=segment-display" />
+    <link rel="stylesheet" href="style.css?v=transcript-choice" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -286,22 +286,13 @@
         </header>
         <div class="form-body">
           <div class="pair">
-            <label>默认引擎
-              <select id="transcript-primary" required>
-                <option value="siliconflow">硅基流动</option>
-                <option value="local">自研本地</option>
-                <option value="groq">Groq</option>
-                <option value="cloudflare">Cloudflare Whisper</option>
-              </select>
+            <label class="field">
+              <span>默认引擎</span>
+              <button type="button" class="choice" id="transcript-primary" aria-label="默认引擎"></button>
             </label>
-            <label>备用引擎
-              <select id="transcript-fallback">
-                <option value="">无备用</option>
-                <option value="siliconflow">硅基流动</option>
-                <option value="local">自研本地</option>
-                <option value="groq">Groq</option>
-                <option value="cloudflare">Cloudflare Whisper</option>
-              </select>
+            <label class="field">
+              <span>备用引擎</span>
+              <button type="button" class="choice" id="transcript-fallback" aria-label="备用引擎"></button>
             </label>
           </div>
           <p id="transcript-settings-error" class="error" role="alert" hidden></p>
@@ -466,9 +457,9 @@
       </div>
     </dialog>
     <div class="toast" id="toast" role="status"></div>
-    <script src="controls.js?v=workspace-cleanup"></script>
+    <script src="controls.js?v=transcript-choice"></script>
     <script src="library.js?v=recording-pagination"></script>
     <script src="knowledge.js?v=markdown"></script>
-    <script src="app.js?v=transcript-pagination"></script>
+    <script src="app.js?v=transcript-choice"></script>
   </body>
 </html>

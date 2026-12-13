@@ -424,10 +424,14 @@ nav a[aria-current="page"] {
 .choice-list .pointed {
   box-shadow: inset 0 0 0 1px #a5b7d3;
 }
-.choice-list [role="option"]:hover,
+.choice-list [role="option"]:not([aria-disabled="true"]):hover,
 .choice-list [aria-selected="true"] {
   background: var(--tint);
   color: var(--accent);
+}
+.choice-list [aria-disabled="true"] {
+  color: var(--muted);
+  cursor: not-allowed;
 }
 .choice-list [aria-selected="true"]::after,
 .check input:checked::after {

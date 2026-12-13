@@ -10,7 +10,9 @@ let searchPrefix = "",
   lastTyped = 0;
 
 function setChoices(button, entries, value) {
-  const items = entries.map(([key, label]) => ({ value: String(key), label: String(label) }));
+  const items = entries.map(([key, label, disabled = false]) => ({
+    value: String(key), label: String(label), disabled,
+  }));
   const selected = items.find((item) => item.value === String(value)) || items[0];
   const previousValue = button.value;
   button.value = selected?.value ?? "";
@@ -51,12 +53,14 @@ function positionChoice() {
   });
 }
 
-function markOption(index) {
+function markOption(index, direction = 1) {
   const options = choiceList.children;
-  if (!options.length) return;
+  index = Math.max(0, Math.min(index, options.length - 1));
+  while (options[index]?.getAttribute("aria-disabled") === "true") index += direction;
+  const active = options[index];
+  if (!active) return;
   options[currentOption]?.classList.remove("pointed");
-  currentOption = Math.max(0, Math.min(index, options.length - 1));
-  const active = options[currentOption];
+  currentOption = index;
   active.classList.add("pointed");
   choiceOwner.setAttribute("aria-activedescendant", active.id);
   const y = active.offsetTop;
@@ -72,6 +76,7 @@ function drawOptions() {
       const el = document.createElement("div");
       el.setAttribute("role", "option");
       el.setAttribute("aria-selected", String(item.value === choiceOwner.value));
+      if (item.disabled) el.setAttribute("aria-disabled", "true");
       el.id = "choice-option-" + index;
       el.dataset.index = index;
       el.textContent =
@@ -80,7 +85,10 @@ function drawOptions() {
     }),
   );
   positionChoice();
-  if (choiceOwner) markOption(items.findIndex((item) => item.value === choiceOwner.value));
+  if (choiceOwner) {
+    const selected = items.findIndex((item) => !item.disabled && item.value === choiceOwner.value);
+    markOption(selected);
+  }
 }
 
 function openChoice(button) {
@@ -116,6 +124,7 @@ function closeChoice() {
 function choose(index) {
   const button = choiceOwner;
   const item = choices.get(button)[index];
+  if (!item || item.disabled) return;
   closeChoice();
   button.value = item.value;
   button.textContent = item.label;
@@ -176,14 +185,18 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   if (!choiceOwner) openChoice(button);
   if (!choiceOwner) return;
-  if (!typed) return markOption(currentOption + step);
+  if (!typed) {
+    const direction = key === "Home" ? 1 : key === "End" ? -1 : Math.sign(step);
+    return markOption(currentOption + step, direction);
+  }
   searchPrefix = (Date.now() - lastTyped > 800 ? "" : searchPrefix) + key.toLowerCase();
   lastTyped = Date.now();
   const ix = choices
     .get(button)
     .findIndex(
       (item) =>
-        item.label.toLowerCase().startsWith(searchPrefix) || item.value.startsWith(searchPrefix),
+        !item.disabled &&
+        (item.label.toLowerCase().startsWith(searchPrefix) || item.value.startsWith(searchPrefix)),
     );
   if (ix >= 0) markOption(ix);
 });

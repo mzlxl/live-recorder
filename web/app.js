@@ -127,16 +127,12 @@ async function loadTranscriptEngine() {
 $("#transcript-engine")?.addEventListener("click", async () => {
   try {
     const info = await api("transcript-engine");
-    $("#transcript-primary").value = info.engine;
-    $("#transcript-fallback").value = info.fallback || "";
-    for (const engine of ["groq", "cloudflare"]) {
-      const ready = info[engine + "_ready"];
-      for (const id of ["transcript-primary", "transcript-fallback"]) {
-        const option = $(`#${id} option[value="${engine}"]`);
-        option.textContent = engineLabels[engine] + (ready ? "" : "（未配置凭据）");
-        option.disabled = !ready;
-      }
-    }
+    const entries = info.options.map((engine) => {
+      const disabled = ["groq", "cloudflare"].includes(engine) && !info[engine + "_ready"];
+      return [engine, engineLabels[engine] + (disabled ? "（未配置凭据）" : ""), disabled];
+    });
+    setChoices($("#transcript-primary"), entries, info.engine);
+    setChoices($("#transcript-fallback"), [["", "无备用"], ...entries], info.fallback || "");
     $("#transcript-settings-error").hidden = true;
     $("#transcript-settings").showModal();
   } catch (e) {
