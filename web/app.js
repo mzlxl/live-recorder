@@ -36,7 +36,7 @@ const esc = (value) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
   );
 const intervalOptions = [5, 10, 15, 20, 30, 45, 60, 90, 120];
-const titles = { dashboard: "录制总览", tasks: "录制任务", recordings: "录音与文稿", knowledge: "知识库" };
+const titles = { dashboard: "录制总览", tasks: "录制任务", recordings: "录音与文稿", knowledge: "知识库", schedules: "定时任务" };
 const transcriptStates = {
   queued: "等待转写",
   running: "正在转写",
@@ -410,6 +410,7 @@ function renderWorkspace() {
 async function refresh() {
   const current = ++revision;
   if (tab === "knowledge") return;
+  if (tab === "schedules") return loadDigests();
   const filter = $("#filter-task").value;
   const recordingQuery =
     "recordings/page?" +
@@ -1305,6 +1306,7 @@ $("#page-date").textContent = new Intl.DateTimeFormat("zh-CN", {
 }).format(new Date());
 initLibrary();
 initKnowledge();
+initDigests();
 loadTranscriptEngine();
 navigate();
 status();

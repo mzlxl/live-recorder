@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f4f6fa" />
     <title>声序 · 直播录制工作台</title>
-    <link rel="stylesheet" href="style.css?v=transcript-choice" />
+    <link rel="stylesheet" href="style.css?v=daily-digest" />
   </head>
   <body>
     <a class="skip" href="#main">跳至内容</a>
@@ -17,6 +17,7 @@
         <a href="#tasks" data-tab="tasks"><i data-icon="tasks"></i>工作台</a>
         <a href="#recordings" data-tab="recordings"><i data-icon="library"></i>录音库</a>
         <a href="#knowledge" data-tab="knowledge"><i data-icon="library"></i>知识库</a>
+        <a href="#schedules" data-tab="schedules"><i data-icon="clock"></i>定时任务</a>
         <a href="#dashboard" data-tab="dashboard"><i data-icon="dashboard"></i>总览</a>
       </nav>
       <div class="header-actions">
@@ -204,6 +205,29 @@
             </form>
           </section>
         </div>
+      </section>
+      <section id="page-schedules" class="collection schedules-page" hidden>
+        <header class="collection-head"><h1>定时任务</h1></header>
+        <section class="panel" aria-labelledby="digest-heading">
+          <div class="panel-head"><h2 id="digest-heading">AI 直播日报</h2></div>
+          <form id="digest-schedule" class="digest-controls">
+            <label class="check"><input id="digest-enabled" type="checkbox" />每天运行</label>
+            <label for="digest-time">北京时间</label>
+            <input id="digest-time" type="time" value="10:00" required />
+            <button class="primary" type="submit" disabled>保存设置</button>
+          </form>
+          <p id="digest-next" class="meta"></p>
+        </section>
+        <section class="panel" aria-labelledby="digest-history-heading">
+          <div class="panel-head"><h2 id="digest-history-heading">运行记录</h2></div>
+          <form id="digest-run" class="digest-controls">
+            <label for="digest-day">直播日期</label>
+            <input id="digest-day" type="date" required />
+            <button type="submit" disabled>运行日报</button>
+          </form>
+          <p id="digest-status" class="meta" role="status"></p>
+          <ul id="digest-history" class="digest-history"></ul>
+        </section>
       </section>
     </main>
     <dialog id="knowledge-archives" aria-labelledby="knowledge-archives-title">
@@ -460,6 +484,7 @@
     <script src="controls.js?v=transcript-choice"></script>
     <script src="library.js?v=recording-pagination"></script>
     <script src="knowledge.js?v=markdown"></script>
-    <script src="app.js?v=transcript-choice"></script>
+    <script src="digest.js?v=1"></script>
+    <script src="app.js?v=daily-digest"></script>
   </body>
 </html>

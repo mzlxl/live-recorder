@@ -186,6 +186,23 @@ python run.py
 
 知识库引用随原文稿保留。要长期积累，请将「定时清理」设为仅删音频、保留文稿，或延长保留期。删除录音及文稿也会清除该场次的纪要、片段和索引。已经保存的历史回答及引用摘录会保留，原录音被删除后无法从引用跳回原文。
 
+## 定时任务与 AI 直播日报
+
+「定时任务」里的 AI 直播日报默认运行时间为北京时间 10:00，在页面勾选「每天运行」并保存后生效。日报复用知识库聊天模型，按文稿片段的实际时间选取前一天的内容。跨午夜的直播将片段归入对应的日期。报告最多 10 条，每条有标题、50 字以内的摘要、300 字以内的明细，以及主播或任务名、北京时间和录音编号。尚未转写的场次计入报告的覆盖提示。没有可用内容时在面板记录状态。
+
+面板可以按日期手动运行、查看 HTML 和重试上传。HTML 保存在 `storage/digests`。发布失败时保留本地报告，重试复用这份 HTML。同日同名文件会先回读校验，确认内容一致后复用链接。
+
+钉钉发布使用 [钉钉 Workspace CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) 的独立可执行文件。Compose 在 `storage/.digest-dws` 下放置对应平台的可执行文件和凭证目录，服务端 `.env` 配置如下：
+
+```dotenv
+RECORDER_DIGEST_FOLDER_URL=https://alidocs.dingtalk.com/i/nodes/实际目录节点ID
+RECORDER_DIGEST_WORKSPACE=实际文档空间ID
+RECORDER_DIGEST_DWS=/opt/recorder/storage/.digest-dws/dws
+RECORDER_DIGEST_DWS_HOME=/opt/recorder/storage/.digest-dws/home
+```
+
+在运行日报的环境用 `dws auth login --device` 授权能写入目标目录的账号。Compose 环境请在容器内以与日报相同的 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME` 和 `DWS_DISABLE_KEYCHAIN=1` 登录，凭证目录只对运行账号开放。直接运行 Python 时可以使用系统 `PATH` 上的 `dws` 和当前登录态。只需本地报告时，目录和文档空间变量留空。钉钉保存的是原始 HTML，桌面和手机端的打开方式取决于钉钉客户端。
+
 ## 部署
 
 ### 一键部署

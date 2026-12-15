@@ -10,7 +10,7 @@ import sqlite3
 import time
 from bisect import bisect_right
 from collections import deque
-from datetime import date
+from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit, quote
 from contextlib import asynccontextmanager
 from typing import Annotated, Optional
@@ -42,7 +42,7 @@ def validate_interval(value):
     return value
 
 import config
-from app import auth, cleanup, db, executor, fsutils, knowledge, processing, transcription, worker
+from app import auth, cleanup, db, digest, executor, fsutils, knowledge, processing, transcription, worker
 from app.scheduler import scheduler, reload_jobs, reload_cleanup_job
 from app.platforms import list_platforms
 from app.recorder import current_recorder, detect_ffmpeg
@@ -56,9 +56,14 @@ async def lifespan(app: FastAPI):
     app.state.login_attempts = deque()
     db.init_db()
     knowledge.init()
+    digest.init()
     processing.recover_interrupted_recordings()
     reload_jobs()
     reload_cleanup_job()
+    digest.reload_schedule(scheduler)
+    digest.catch_up()
+    scheduler.add_job(digest.run_pending, "interval", seconds=10, id="daily_digest_worker",
+                      replace_existing=True, coalesce=True, max_instances=1)
     scheduler.add_job(processing.nightly_retries, "cron", hour=2, minute=0, id="processing_retries",
                       replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=300)
     scheduler.add_job(processing.expire_attempts, "interval", minutes=1, id="processing_watchdog",
@@ -762,6 +767,45 @@ class CleanupPolicy(BaseModel):
     retention_days: int = Field(strict=True, ge=1, le=36500)
     run_at: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
     keep_transcript: bool
+
+
+class DigestSchedule(BaseModel):
+    enabled: bool
+    run_at: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+@app.get("/api/digests")
+def api_digests():
+    job = scheduler.get_job("daily_digest")
+    return {**digest.settings(), "runs": digest.runs(),
+            "yesterday": (datetime.now(digest.BEIJING).date() - timedelta(days=1)).isoformat(),
+            "next_run": job.next_run_time.isoformat() if job and job.next_run_time else None}
+
+
+@app.put("/api/digests/schedule")
+def api_digest_schedule(settings: DigestSchedule):
+    db.set_settings({"digest_enabled": "1" if settings.enabled else "0", "digest_run_at": settings.run_at})
+    digest.reload_schedule(scheduler)
+    return api_digests()
+
+
+@app.post("/api/digests/{day}/run", status_code=202)
+def api_digest_run(day: date):
+    if day >= datetime.now(digest.BEIJING).date():
+        raise HTTPException(422, "只能整理昨天及更早的直播")
+    accepted = digest.enqueue(day)
+    return {**api_digests(), "accepted": accepted}
+
+
+@app.get("/api/digests/{day}/html")
+def api_digest_html(day: date):
+    path = digest.path_for(day)
+    if not path.is_file():
+        raise HTTPException(404, "这个日期还没有日报")
+    return FileResponse(path, media_type="text/html", headers={
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        "Cache-Control": "private, no-store",
+    })
 
 
 @app.get("/api/cleanup-policy")
