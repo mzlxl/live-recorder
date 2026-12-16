@@ -4,10 +4,11 @@ import json
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-from app import db, digest, digest_publish, knowledge
+from app import db, digest, digest_publish, digest_sources, knowledge
 
 
 class DigestTests(unittest.TestCase):
@@ -18,6 +19,7 @@ class DigestTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.object(db, "DB_PATH", str(Path(temp.name) / "db.sqlite3")))
+        self.collect = self.enterContext(patch.object(digest_sources, "collect", return_value=([], [])))
         db.init_db()
         digest.init()
         self.task = db.create_task("研发直播", "https://example.test/live", anchor_name="老周 <测试>")
@@ -76,6 +78,7 @@ class DigestTests(unittest.TestCase):
             self.assertEqual(digest.runs()[0]["status"], "published")
             self.assertFalse(digest.enqueue(self.day))
             summarize.assert_called_once()
+            self.collect.assert_called_once()
 
     def test_empty_day_and_duplicate_scheduled_run(self):
         self.assertTrue(digest.enqueue(self.day, scheduled=True))
@@ -84,6 +87,54 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(digest.runs()[0]["status"], "empty")
         self.assertFalse(digest.enqueue(self.day, scheduled=True))
         self.assertFalse(digest.path_for(self.day).exists())
+
+    def test_external_only_report_keeps_verified_url_and_partial_failure(self):
+        stamp = datetime(2026, 12, 9, 9, tzinfo=digest.BEIJING)
+        entry = digest_sources.Entry("Hacker News", "https://example.test/?a=1&b=2", stamp, "新工具", "开源工作流")
+        self.collect.return_value = ([entry], ["Product Hunt"])
+        item = {"source": "1", "category": "AI 玩法", "title": "<试验>", "summary": "整理笔记",
+                "detail": "给已有文档添加标签。"}
+        response = {"choices": [{"message": {"content": json.dumps([item])}}]}
+        invalid = {"choices": [{"message": {"content": json.dumps([{**item, "category": "无效分类"}])}}]}
+        with (patch.object(knowledge, "model_settings", return_value=self.model_config),
+              patch.object(knowledge, "model_request", side_effect=[invalid, response]),
+              patch.object(digest_publish, "target", return_value=None)):
+            self.assertEqual(digest.process(self.day)[0], "ready")
+        report = digest.path_for(self.day).read_text(encoding="utf-8")
+        for text in ("AI 外部精选", "本期暂无可用直播精选", "AI 玩法", "&lt;试验&gt;",
+                     "href=\"https://example.test/?a=1&amp;b=2\"", "未能读取来源 · Product Hunt", "12-09 09:00"):
+            self.assertIn(text, report)
+
+    def test_no_data_after_source_failure_can_be_retried(self):
+        self.collect.return_value = ([], ["OpenAI"])
+        self.assertTrue(digest.enqueue(self.day))
+        digest.run_pending()
+        self.assertEqual(digest.runs()[0]["status"], "failed")
+        self.assertIn("OpenAI", digest.runs()[0]["error"])
+        self.assertTrue(digest.enqueue(self.day))
+        self.assertFalse(digest.path_for(self.day).exists())
+
+    def test_source_publication_day_links_and_decode_retry(self):
+        start = datetime(2026, 12, 9, tzinfo=digest.BEIJING)
+        end = start + timedelta(days=1)
+        feed = b'''<feed xmlns="http://www.w3.org/2005/Atom">
+          <entry><published>2026-12-08T16:00:00Z</published><title>Tools</title><summary>&lt;b&gt;Workflow&lt;/b&gt;</summary>
+                 <link rel="alternate" href="https://example.test/tool#more"/></entry>
+          <entry><published>2026-12-08T15:59:59Z</published><updated>2026-12-09T00:00:00Z</updated>
+                 <title>Old</title><link rel="alternate" href="https://example.test/old"/></entry>
+          <entry><published>2026-12-09T16:00:00Z</published><title>Tomorrow</title>
+                 <link rel="alternate" href="https://example.test/tomorrow"/></entry>
+          <entry><published>2026-12-09T01:00:00Z</published><title>Bad URL</title>
+                 <link rel="alternate" href="javascript:alert(1)"/></entry>
+        </feed>'''
+        with (patch.object(digest_sources, "urlopen", side_effect=[BytesIO(b"<broken>"), BytesIO(feed)]) as read,
+              self.assertLogs(digest_sources.__name__, "WARNING")):
+            entries = digest_sources.load_source("Feed", "https://example.test", digest_sources.rss_entries, start, end)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(entries, [digest_sources.Entry("Feed", "https://example.test/tool", start, "Tools", "Workflow")])
+        found = {"hits": [{"objectID": "123", "title": "A discussion", "created_at_i": int(start.timestamp())}]}
+        entries = digest_sources.hn_entries(json.dumps(found), "HN", start, end)
+        self.assertEqual(entries[0].url, "https://news.ycombinator.com/item?id=123")
 
     def test_publish_checks_readback_and_skips_existing_identical_file(self):
         path = digest.path_for(self.day)
@@ -95,10 +146,12 @@ class DigestTests(unittest.TestCase):
         def dws(args, cwd, action):
             if args[1] == "+list":
                 return listed
+            if args[1] == "+info":
+                return {"data": {"extension": "html"}}
             if args[1] == "+upload":
                 self.assertEqual(args[2:], ["--file", path.name, "--workspace", "workspace", "--folder", "folder", "--yes"])
-                listed["nodes"].append({"name": path.stem, "extension": "html", "nodeId": "saved"})
-                return {"data": {"nodeId": "saved"}}
+                listed["nodes"].append({"name": path.stem, "nodeType": "file", "nodeId": "saved"})
+                return {"ok": True}
             (Path(cwd) / args[-1]).write_bytes(path.read_bytes())
             return {}
 

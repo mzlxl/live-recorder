@@ -10,15 +10,19 @@
     body { margin: 0; background: #f1f5f0; color: var(--ink); font-family: system-ui, sans-serif; line-height: 1.65; }
     main { width: min(100% - 32px, 740px); margin: 0 auto; padding: 40px 0 56px; }
     header { border-top: 4px solid var(--accent); padding-top: 18px; margin-bottom: 24px; }
-    time, footer { color: #4e655c; font-size: .88rem; }
+    time, footer, .coverage { color: #4e655c; font-size: .88rem; }
     h1 { margin: 3px 0 6px; font-size: clamp(2rem, 6vw, 3.4rem); letter-spacing: -.045em; line-height: 1.15; }
     header p { margin: 0; color: #4e655c; }
     article { background: #fff; border: 1px solid var(--rule); border-radius: 14px; padding: clamp(16px, 4vw, 28px); margin: 0 0 14px; overflow-wrap: anywhere; }
-    h2 { margin: 0 0 8px; font-size: 1.24rem; line-height: 1.45; }
+    section + section { border-top: 1px solid var(--rule); margin-top: 28px; padding-top: 20px; }
+    h2 { margin: 0 0 12px; font-size: 1.5rem; }
+    h3, h4 { margin: 0 0 8px; font-size: 1.24rem; line-height: 1.45; }
+    section > h3 { margin-top: 18px; }
     p { margin: 0 0 14px; }
     .summary { color: var(--accent); font-weight: 670; }
     .detail { white-space: pre-line; }
     footer { border-top: 1px solid var(--rule); padding-top: 10px; }
+    footer a { color: var(--accent); }
     @media (max-width: 440px) { main { padding-top: 22px; } }
   </style>
 </head>
@@ -29,7 +33,14 @@
       <h1>AI 直播日报</h1>
       <p>$coverage</p>
     </header>
-    $cards
+    <section aria-labelledby="live-title">
+      <h2 id="live-title">直播精选</h2>
+      $cards
+    </section>
+    <section aria-labelledby="external-title">
+      <h2 id="external-title">AI 外部精选</h2>
+      $external
+    </section>
   </main>
 </body>
 </html>
