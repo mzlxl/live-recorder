@@ -1,5 +1,6 @@
 """读取日报使用的公开订阅源和 Hacker News 搜索。"""
 
+import gzip
 import json
 import logging
 import re
@@ -9,10 +10,12 @@ from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html import unescape
 from http.client import HTTPException
+from io import BytesIO
 from time import monotonic
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
+from zlib import error as CompressionError
 
 FEEDS = (
     ("OpenAI", "https://openai.com/news/rss.xml"),
@@ -95,19 +98,25 @@ def hn_entries(raw, publisher, begin, end):
 
 
 def load_source(publisher, url, parse, begin, end):
-    request = Request(url, headers={"User-Agent": "LiveRecorderDailyDigest/1.0"})
+    request = Request(url, headers={"User-Agent": "LiveRecorderDailyDigest/1.0", "Accept-Encoding": "gzip"})
     for _ in range(2):
         try:
             raw = bytearray()
             with urlopen(request, timeout=10) as response:
                 deadline = monotonic() + 18
+                encoding = response.headers.get("Content-Encoding", "").lower()
                 while chunk := response.read1(65536):
                     raw.extend(chunk)
                     if monotonic() >= deadline or len(raw) > MAX_RESPONSE_BYTES:
                         raise ValueError("订阅响应读取超限")
+            if encoding == "gzip":
+                with gzip.GzipFile(fileobj=BytesIO(raw)) as compressed:
+                    raw = compressed.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise ValueError("订阅响应解压超限")
             return parse(raw, publisher, begin, end)
-        except (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError,
-                ElementTree.ParseError) as error:
+        except (OSError, EOFError, HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+                CompressionError, ElementTree.ParseError) as error:
             logging.getLogger(__name__).warning("日报来源 %s 读取失败：%s", publisher, error)
     return None
 

@@ -1,5 +1,6 @@
 """日报日期归属、字数、来源和发布幂等回归。"""
 
+import gzip
 import json
 import tempfile
 import unittest
@@ -127,7 +128,11 @@ class DigestTests(unittest.TestCase):
           <entry><published>2026-12-09T01:00:00Z</published><title>Bad URL</title>
                  <link rel="alternate" href="javascript:alert(1)"/></entry>
         </feed>'''
-        with (patch.object(digest_sources, "urlopen", side_effect=[BytesIO(b"<broken>"), BytesIO(feed)]) as read,
+        broken = BytesIO(b"<broken>")
+        broken.headers = {}
+        compressed = BytesIO(gzip.compress(feed))
+        compressed.headers = {"Content-Encoding": "gzip"}
+        with (patch.object(digest_sources, "urlopen", side_effect=[broken, compressed]) as read,
               self.assertLogs(digest_sources.__name__, "WARNING")):
             entries = digest_sources.load_source("Feed", "https://example.test", digest_sources.rss_entries, start, end)
         self.assertEqual(read.call_count, 2)
