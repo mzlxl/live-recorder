@@ -106,6 +106,15 @@ class DigestTests(unittest.TestCase):
                      "href=\"https://example.test/?a=1&amp;b=2\"", "未能读取来源 · Product Hunt", "12-09 09:00"):
             self.assertIn(text, report)
 
+    def test_reconsiders_empty_external_selection(self):
+        row = {"source": "1", "category": "核心新闻", "title": "发布新工具", "summary": "工具已上线", "detail": "面向编辑。"}
+        empty = {"choices": [{"message": {"content": "[]"}}]}
+        selected = {"choices": [{"message": {"content": json.dumps([row])}}]}
+        with patch.object(knowledge, "model_request", side_effect=[empty, selected]) as request:
+            self.assertEqual(digest.model_items(digest.EXTERNAL, [{"source": "1"}], self.model_config,
+                                                digest.EXTERNAL_CATEGORIES), [row])
+        self.assertEqual(request.call_count, 2)
+
     def test_no_data_after_source_failure_can_be_retried(self):
         self.collect.return_value = ([], ["OpenAI"])
         self.assertTrue(digest.enqueue(self.day))
