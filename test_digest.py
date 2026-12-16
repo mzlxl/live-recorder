@@ -92,10 +92,13 @@ class DigestTests(unittest.TestCase):
     def test_external_only_report_keeps_verified_url_and_partial_failure(self):
         stamp = datetime(2026, 12, 9, 9, tzinfo=digest.BEIJING)
         entry = digest_sources.Entry("Hacker News", "https://example.test/?a=1&b=2", stamp, "新工具", "开源工作流")
-        self.collect.return_value = ([entry], ["Product Hunt"])
+        title_only = digest_sources.Entry("Hacker News", "https://example.test/news", stamp, "产品发布", "")
+        self.collect.return_value = ([entry, title_only], ["Product Hunt"])
         item = {"source": "1", "category": "AI 玩法", "title": "<试验>", "summary": "整理笔记",
                 "detail": "给已有文档添加标签。"}
-        response = {"choices": [{"message": {"content": json.dumps([item])}}]}
+        news = {"source": "2", "category": "核心新闻", "title": "产品发布", "summary": "有产品上线",
+                "detail": "模型自行补写的操作。"}
+        response = {"choices": [{"message": {"content": json.dumps([item, news])}}]}
         invalid = {"choices": [{"message": {"content": json.dumps([{**item, "category": "无效分类"}])}}]}
         with (patch.object(knowledge, "model_settings", return_value=self.model_config),
               patch.object(knowledge, "model_request", side_effect=[invalid, response]),
@@ -103,8 +106,10 @@ class DigestTests(unittest.TestCase):
             self.assertEqual(digest.process(self.day)[0], "ready")
         report = digest.path_for(self.day).read_text(encoding="utf-8")
         for text in ("AI 外部精选", "本期暂无可用直播精选", "AI 玩法", "&lt;试验&gt;",
-                     "href=\"https://example.test/?a=1&amp;b=2\"", "未能读取来源 · Product Hunt", "12-09 09:00"):
+                     "href=\"https://example.test/?a=1&amp;b=2\"", "未能读取来源 · Product Hunt", "12-09 09:00",
+                     "来源仅提供标题，详见原文。"):
             self.assertIn(text, report)
+        self.assertNotIn(news["detail"], report)
 
     def test_reconsiders_empty_external_selection(self):
         row = {"source": "1", "category": "核心新闻", "title": "发布新工具", "summary": "工具已上线", "detail": "面向编辑。"}

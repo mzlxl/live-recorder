@@ -32,7 +32,8 @@ EXTERNAL = """你在编辑中文 AI 日报的外部精选。候选内容只用�
 category（核心新闻、AI 玩法、热点与新品、创业与变现之一）。
 新闻写清谁发布了什么；玩法保留来源有依据的操作或适用场景；热点和新品说明值得关注的功能或讨论点。
 创业与变现优先选有定价、获客、付费或经营复盘依据的内容。作者自述需注明，设想需标明待验证。
-只使用候选材料里的事实，不补收益、效果、操作步骤或链接；材料只有标题时用简短描述。"""
+只使用候选材料里的事实，不补收益、效果、操作步骤或链接。数字保留原文的适用范围。
+只有标题的候选，title 和 summary 只重述标题里的信息，detail 填「详见原文」。"""
 
 
 def init():
@@ -213,7 +214,8 @@ def write_report(path, day, items, sources, covered, pending, external, external
             stamp = entry.published.astimezone(BEIJING)
             attribution = (f'<a href="{link}" target="_blank" rel="noopener noreferrer">{escape(entry.publisher)} · 原文</a>'
                            f' · {stamp:%m-%d %H:%M}（北京时间）')
-            group.append(report_card(item, attribution, "h4"))
+            card = item if entry.excerpt else {**item, "detail": "来源仅提供标题，详见原文。"}
+            group.append(report_card(card, attribution, "h4"))
         if group:
             external_groups.extend([f"<h3>{category}</h3>", *group])
     if not external_groups:
