@@ -416,7 +416,7 @@ def api_retry_processing(rec_id: int, stage: str):
     if not db.get_recording(rec_id):
         raise HTTPException(404, "录音不存在")
     if not processing.retry(rec_id, stage):
-        raise HTTPException(409, "该阶段当前无法重试，归档、运行中或原始文件缺失的录音不可重试")
+        raise HTTPException(409, "该阶段当前无法重试，请检查处理状态、所需的音频或文稿及模型配置")
     return {"ok": True}
 
 

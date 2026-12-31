@@ -1,4 +1,5 @@
 """验证录音处理的限次补偿、失联标记、归档限制和音频重封装。"""
+import json
 import sqlite3
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import config
 from app import cleanup, db, executor, knowledge, processing, transcription, worker
@@ -104,19 +106,137 @@ class ProcessingTests(unittest.TestCase):
         db.set_transcript_result(healthy, "completed", "[]", attempt=live["attempt"])
         self.assertEqual(db.get_transcript(stuck)["status"], "completed")
 
-    def test_archived_record_cannot_retry_failed_knowledge(self):
-        rec_id = self.failed_transcript(self.now - timedelta(days=1))
+    def archived_transcript(self, when):
+        rec_id = self.failed_transcript(when)
         self.assertTrue(processing.retry(rec_id, "transcript"))
         job = db.claim_transcript()
         db.set_transcript_result(rec_id, "completed", '[[{"start":0,"end":1,"text":"验收文稿"}]]', attempt=job["attempt"])
+        cleanup.remove(rec_id, keep_transcript=True)
+        return rec_id
+
+    def test_archived_knowledge_recovers_without_audio(self):
+        rec_id = self.archived_transcript(self.now - timedelta(days=5))
+        saved = db.get_transcript(rec_id)
+        self.assertEqual(db.get_recording(rec_id)["status"], "transcript_only")
+        self.assertTrue(knowledge.ingest())
+        with patch.object(knowledge, "open_model_response", side_effect=URLError(TimeoutError())):
+            self.assertTrue(knowledge.enrich())
+        stage = processing.attach([db.get_recording(rec_id)])[0]["processing"]["knowledge"]
+        self.assertEqual(stage["status"], "failed")
+        self.assertIn("超时", stage["error"])
+        self.assertTrue(stage["can_retry"])
+        self.assertTrue(stage["auto_exhausted"])
+        self.assertFalse(processing.retry(rec_id, "save"))
+        self.assertFalse(processing.retry(rec_id, "transcript"))
+        self.assertFalse(processing.retry(rec_id, "knowledge", base_id=self.base + 1))
+        self.assertTrue(processing.retry(rec_id, "knowledge", base_id=self.base))
+        self.assertFalse(processing.retry(rec_id, "knowledge"))
+        with patch.object(knowledge, "chat", return_value='{"summary":"已恢复","points":[]}'):
+            for _ in range(2):
+                knowledge.dispatch(threading.Event())
+        self.assertEqual(knowledge.sources(self.base)[0]["summary"], "已恢复")
+        self.assertEqual(db.get_transcript(rec_id), saved)
+        self.assertFalse(processing.retry(rec_id, "knowledge"))
+
+    def test_archive_keeps_knowledge_retry_window_and_limits(self):
+        rec_id = self.archived_transcript(self.now - timedelta(days=1))
+        self.assertTrue(knowledge.ingest())
+        with patch.object(knowledge, "open_model_response", side_effect=HTTPError("", 429, "", {}, None)):
+            self.assertTrue(knowledge.enrich())
+        self.assertIn("429", knowledge.sources(self.base)[0]["error"])
+        self.assertEqual(processing.nightly_retries(self.now), 1)
+        self.assertEqual(processing.nightly_retries(self.now), 0)
+        self.assertEqual(processing.attach([db.get_recording(rec_id)])[0]["processing"]["knowledge"]["status"], "queued")
+
+    def test_archived_retry_keeps_complete_chapters_and_only_rechecks_index_once(self):
+        rec_id = self.failed_transcript(self.now - timedelta(days=5))
+        self.assertTrue(processing.retry(rec_id, "transcript"))
+        job = db.claim_transcript()
+        text = json.dumps([[{"start": i * 30, "end": i * 30 + 1, "text": str(i)} for i in range(11)]])
+        db.checkpoint(rec_id, 331, text, job["attempt"])
+        db.set_transcript_result(rec_id, "completed", text, attempt=job["attempt"])
+        self.assertTrue(knowledge.ingest())
+        with patch.object(knowledge, "chat", side_effect=['{"summary":"前十条","points":[]}', TimeoutError()]):
+            self.assertTrue(knowledge.enrich())
+            self.assertTrue(knowledge.enrich())
+        self.assertTrue(processing.retry(rec_id, "knowledge"))
+        cleanup.remove(rec_id, keep_transcript=True)
+        self.assertTrue(knowledge.ingest())
+        self.assertFalse(knowledge.ingest())
+        with patch.object(knowledge, "chat", side_effect=['{"summary":"末条","points":[]}', "整场"]):
+            self.assertTrue(knowledge.enrich())
+            self.assertTrue(knowledge.enrich())
+        source = knowledge.sources(self.base)[0]
+        self.assertEqual(source["summary"], "整场")
+        self.assertEqual([n["summary"] for n in source["notes"]], ["前十条", "末条"])
+        history = processing.attach([db.get_recording(rec_id)], detail=True)[0]["processing_history"]
+        self.assertIn(("manual", "completed"), [(a["trigger"], a["status"]) for a in history if a["stage"] == "knowledge"])
+
+    def test_incremental_knowledge_keeps_overlapping_sentence_and_refreshes_last_chapter(self):
+        rec_id = db.create_recording(self.task)
+        db.upsert_part(rec_id, 0, "0.m4a", 0, 60.4, 100)
+        db.queue_part_transcript(rec_id)
+        job = db.claim_part_transcript()
+        db.set_part_transcript_result(rec_id, 0, "completed", '[[{"start":0,"end":60.4,"text":"第一段"}]]',
+                                      attempt=job["attempt"])
+        self.assertTrue(knowledge.ingest())
+        with patch.object(knowledge, "chat", return_value='{"summary":"第一段","points":[]}'):
+            self.assertTrue(knowledge.enrich())
+            self.assertTrue(knowledge.enrich())
+        db.upsert_part(rec_id, 1, "1.m4a", 60.2, 60, 100)
+        db.queue_part_transcript(rec_id)
+        job = db.claim_part_transcript()
+        db.set_part_transcript_result(rec_id, 1, "completed", '[[{"start":0,"end":2,"text":"第二段首句"}]]',
+                                      attempt=job["attempt"])
+        self.assertTrue(knowledge.ingest())
+        self.assertFalse(knowledge.ingest())
+        with db._conn() as conn:
+            text = "".join(r[0] for r in conn.execute("SELECT text FROM knowledge_segments ORDER BY id"))
+        self.assertEqual(text.replace(" ", ""), "第一段第二段首句")
+        self.assertEqual(knowledge.sources(self.base)[0]["notes"], [])
+        with patch.object(knowledge, "chat", return_value='{"summary":"两段","points":[]}'):
+            self.assertTrue(knowledge.enrich())
+            self.assertTrue(knowledge.enrich())
+        self.assertEqual(knowledge.sources(self.base)[0]["summary"], "两段")
+
+    def test_late_first_part_is_not_skipped_after_retry(self):
+        rec_id = db.create_recording(self.task)
+        for index in range(2):
+            db.upsert_part(rec_id, index, f"{index}.m4a", index * 60, 60, 100)
+        db.queue_part_transcript(rec_id)
+        job = db.claim_part_transcript()
+        db.set_part_transcript_result(rec_id, 0, "failed", error="断连", attempt=job["attempt"])
+        job = db.claim_part_transcript()
+        db.set_part_transcript_result(rec_id, 1, "completed", '[[{"start":0,"end":5,"text":"后段"}]]',
+                                      attempt=job["attempt"])
+        knowledge.ingest()
+        audio = self.audio / "whole.m4a"
+        audio.write_bytes(b"fixture")
+        db.finish_recording(rec_id, str(audio), 120, 100)
+        db.finish_partial_transcript(rec_id)
+        self.assertTrue(processing.retry(rec_id, "transcript"))
+        job = db.claim_part_transcript()
+        db.set_part_transcript_result(rec_id, 0, "completed", '[[{"start":0,"end":5,"text":"前段"}]]',
+                                      attempt=job["attempt"])
+        knowledge.ingest()
+        with db._conn() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT text FROM knowledge_segments ORDER BY id")],
+                             ["前段", "后段"])
+
+    def test_bad_new_part_does_not_erase_indexed_text(self):
+        rec_id = db.create_recording(self.task)
+        db.upsert_part(rec_id, 0, "0.m4a", 0, 30, 100)
+        db.queue_part_transcript(rec_id)
+        with db._conn() as conn:
+            conn.execute("UPDATE transcripts SET paragraphs=?,processed=30 WHERE recording_id=?",
+                         ('[[{"start":0,"end":3,"text":"已入库"}]]', rec_id))
         self.assertTrue(knowledge.ingest())
         with db._conn() as conn:
-            conn.execute("UPDATE knowledge_sources SET status='failed',error='验收错误' WHERE recording_id=?", (rec_id,))
-        cleanup.remove(rec_id, keep_transcript=True)
-        self.assertEqual(db.get_recording(rec_id)["status"], "transcript_only")
-        self.assertFalse(processing.retry(rec_id, "knowledge"))
-        self.assertFalse(processing.retry(rec_id, "transcript"))
-        self.assertFalse(processing.attach([db.get_recording(rec_id)], detail=True)[0]["processing"]["knowledge"]["can_retry"])
+            conn.execute("UPDATE transcripts SET paragraphs='[[{}]]',processed=60 WHERE recording_id=?", (rec_id,))
+        self.assertTrue(knowledge.ingest())
+        self.assertEqual(knowledge.sources(self.base)[0]["status"], "failed")
+        with db._conn() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT text FROM knowledge_segments")], ["已入库"])
 
     def test_old_stuck_knowledge_is_failed_without_auto_retry(self):
         now = datetime.now(processing.BEIJING)

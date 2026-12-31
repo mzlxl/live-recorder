@@ -65,7 +65,7 @@ def remove(rec_id, keep_transcript=False, scheduled=None):
                 (rec_id,),
             )
             conn.execute("""UPDATE processing_attempts SET status='interrupted',ended_at=?,error='录音已归档'
-                            WHERE recording_id=? AND status='queued'""", (db.now_str(), rec_id))
+                            WHERE recording_id=? AND status='queued' AND stage!='knowledge'""", (db.now_str(), rec_id))
         else:
             conn.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
         # 分片随整体音频一起删除；仅保留文稿时也删除分片

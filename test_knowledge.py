@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 from datetime import date, timedelta
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -13,9 +14,11 @@ from unittest.mock import patch
 from playwright.sync_api import expect, sync_playwright
 
 import config
-from app import db, knowledge
+from app import db, knowledge, worker as dispatcher
 from test_e2e import PROFILE, isolated_service, pick, sign_in
-from test_library_ui import add_record
+from test_library_ui import add_record as add_audio
+
+add_record = partial(add_audio, duration=10)
 
 
 class ModelStub(BaseHTTPRequestHandler):
@@ -102,8 +105,8 @@ def publish_text(recording_id, text):
     paragraphs = json.dumps([[{"text": text, "start": 0.25, "end": 1}]], ensure_ascii=False)
     with db._conn() as conn:
         conn.execute("INSERT OR IGNORE INTO transcripts(recording_id) VALUES(?)", (recording_id,))
-        conn.execute("UPDATE transcripts SET status='completed',paragraphs=? WHERE recording_id=?",
-                     (paragraphs, recording_id))
+        conn.execute("""UPDATE transcripts SET status='completed',paragraphs=?,transcript_chars=?,transcript_size=?
+                        WHERE recording_id=?""", (paragraphs, *db.transcript_metrics(paragraphs), recording_id))
 
 
 def wait_for_source(call, library_id, recording_id, ready):
@@ -233,22 +236,31 @@ def verify(page, url):
         assert search(1, "新增候选")[0]["recording_id"] == failed
     finally:
         ModelStub.fail_embedding = ModelStub.fail_chat = False
+    call("DELETE", f"recordings/{failed}?keep_transcript=true")
     page.goto(url + "/#recordings")
-    page.locator(f'[data-action="read"][data-id="{failed}"]').click()
+    row = page.locator(f'#recording-list .row:has([data-action="read"][data-id="{failed}"])')
+    expect(row).to_contain_text("已归档 · 沉淀失败")
+    for width in (1440, 375, 320):
+        page.set_viewport_size({"width": width, "height": 780})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    row.get_by_role("button", name="查看文稿").click()
     expect(page.locator("#processing-stages")).to_contain_text("沉淀失败")
-    page.get_by_role("button", name="重试沉淀").click()
+    expect(page.locator("#audio-panel")).not_to_be_visible()
+    page.get_by_role("button", name="重试沉淀").press("Enter")
     wait_for_source(call, 1, failed, lambda item: item["status"] == "completed")
-    expect(page.locator("#processing-stages")).to_contain_text("已沉淀")
+    # 录音列表和详情每 10 秒轮询一次，等待后台完成后的下一轮刷新。
+    expect(page.locator("#processing-stages")).to_contain_text("已沉淀", timeout=15000)
+    expect(row).to_contain_text("已归档 · 已沉淀")
+    page.keyboard.press("Escape")
 
     asr, _ = add_record(task, transcript=False)
     with db._conn() as conn:
         conn.execute("INSERT INTO transcripts(recording_id,status,error) VALUES(?,'failed','合成转写错误')", (asr,))
     page.goto(url + "/#tasks")
     expect(page.locator("#processing-stages")).to_contain_text("合成转写错误")
-    with patch.object(db, "claim_transcript", return_value=None):
-        page.get_by_role("button", name="重试转写").click()
-        expect(page.locator("#processing-stages")).to_contain_text("等待转写")
-        call("POST", f"recordings/{asr}/processing/transcript/retry", status=409)
+    page.get_by_role("button", name="重试转写").click()
+    expect(page.locator("#processing-stages")).to_contain_text("等待转写")
+    call("POST", f"recordings/{asr}/processing/transcript/retry", status=409)
 
     page.goto(url + "/#knowledge")
     for width in (320, 390, 1440):
@@ -270,10 +282,11 @@ def verify(page, url):
     expect(page.locator(".knowledge-answer").last).to_have_text("接着刚才的话题。[1]")
     page.locator(".knowledge-answer button[data-reference]").first.click()
     expect(page.locator("#reader")).to_be_visible()
-    page.wait_for_function("() => Math.abs(document.querySelector('#player').currentTime - 0.25) < 0.02")
-    assert page.locator("#player").evaluate("(audio) => audio.duration === 1")
-    page.locator("#player").evaluate("(audio) => audio.play()")
+    expect(page.locator("#play-position")).to_have_value("0.3")  # 进度条步长 0.1 秒
+    assert page.locator("#player").get_attribute("src") is None
+    page.get_by_role("button", name="播放录音").click()
     page.wait_for_function("() => document.querySelector('#player').currentTime > 0.25")
+    assert page.locator("#player").evaluate("(audio) => audio.duration === 10")
     page.keyboard.press("Escape")
     page.locator("#knowledge-question").fill("中断验收")
     page.locator("#knowledge-question").press("Enter")
@@ -346,7 +359,9 @@ if __name__ == "__main__":
         worker = threading.Thread(target=model.serve_forever, daemon=True)
         worker.start()
         try:
-            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            with tempfile.TemporaryDirectory() as tmp, patch.object(dispatcher, "POLL_INTERVAL", 0.1), (
+                patch.object(db, "claim_transcript", return_value=None)
+            ), patch.dict(os.environ, {
                 "RECORDER_AI_BASE_URL": f"http://127.0.0.1:{model.server_port}/v1",
                 "RECORDER_AI_API_KEY": "test-key",
                 "RECORDER_AI_CHAT_MODEL": "test-chat",

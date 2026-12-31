@@ -12,17 +12,17 @@ from app import db
 from test_e2e import CREDENTIALS, PROFILE, isolated_service, pick, sign_in
 
 
-def add_record(task, transcript=True):
+def add_record(task, transcript=True, duration=1):
     rec_id = db.create_recording(task)
     path = Path(config.STORAGE_DIR, f"{rec_id}.wav")
     with wave.open(str(path), "wb") as output:
-        output.setparams((1, 2, 8000, 8000, "NONE", "not compressed"))
-        output.writeframes(bytes(16000))
+        output.setparams((1, 2, 8000, 8000 * duration, "NONE", "not compressed"))
+        output.writeframes(bytes(16000 * duration))
     with db._conn() as conn:
         conn.execute(
-            """UPDATE recordings SET file_path=?, file_size=?, status='completed', end_time=?, duration=1
+            """UPDATE recordings SET file_path=?, file_size=?, status='completed', end_time=?, duration=?
                         WHERE id=?""",
-            (str(path), path.stat().st_size, db.now_str(), rec_id),
+            (str(path), path.stat().st_size, db.now_str(), duration, rec_id),
         )
         if transcript:
             text = json.dumps([[{"start": 0, "end": 1, "text": "这份文稿可以保留。"}]], ensure_ascii=False)
@@ -73,17 +73,17 @@ def verify_transcript_settings(page, url):
     fallback = dialog.get_by_label("备用引擎")
     save = dialog.get_by_role("button", name="保存转写设置")
     trigger.click()
-    expect(default).to_have_value("siliconflow")
-    expect(fallback).to_have_value("local")
-    default.select_option("local")
+    expect(default).to_have_text("硅基流动")
+    expect(fallback).to_have_text("自研本地")
+    pick(page, default, "自研本地")
     save.click()
     expect(dialog.get_by_role("alert")).to_have_text("默认和备用转写引擎不能相同")
-    fallback.select_option("siliconflow")
+    pick(page, fallback, "硅基流动")
     save.click()
     expect(trigger).to_have_text("转写：自研本地")
     trigger.click()
-    expect(fallback).to_have_value("siliconflow")
-    fallback.select_option("")
+    expect(fallback).to_have_text("硅基流动")
+    pick(page, fallback, "无备用")
     save.click()
     expect(dialog).not_to_be_visible()
     engine_endpoint = url + "/api/transcript-engine"
@@ -132,13 +132,13 @@ def verify(page, url, engine):
     expect(page.locator("#retention-days")).to_have_value("30")
     expect(page.locator("#policy-mode [value=all]")).to_be_checked()
     page.locator("#retention-days").fill("0")
-    page.get_by_text("保存设置", exact=True).click()
+    policy.get_by_text("保存设置", exact=True).click()
     expect(page.locator("#policy-error")).to_be_visible()
     page.locator("#retention-days").fill("15")
     pick(page, page.get_by_role("combobox", name="每日执行时间小时"), "23")
     pick(page, page.get_by_role("combobox", name="每日执行时间分钟"), "59")
     page.locator("#policy-mode [value=audio]").check()
-    page.get_by_text("保存设置", exact=True).click()
+    policy.get_by_text("保存设置", exact=True).click()
     top_cleanup.click()
     expect(policy).to_be_visible()
     expect(page.locator("#policy-mode [value=audio]")).to_be_checked()
@@ -177,7 +177,7 @@ def verify(page, url, engine):
     expect(page.locator("#policy-mode [value=audio]")).to_be_checked()
     page.locator("#retention-days").fill("21")
     page.locator("#policy-enabled").uncheck()
-    page.get_by_text("保存设置", exact=True).click()
+    policy.get_by_text("保存设置", exact=True).click()
     expect(page.locator("#policy-summary")).to_have_text("定时清理已关闭")
     settings = page.request.get(url + "/api/cleanup-policy").json()
     assert not settings["enabled"] and settings["retention_days"] == 21
@@ -191,7 +191,7 @@ def verify(page, url, engine):
     page.locator("#confirm-mode [value=audio]").check()
     page.locator("#confirm-submit").click()
     expect(page.locator("#reader")).not_to_be_visible()
-    expect(page.locator("#recording-list")).to_contain_text("仅保留文稿")
+    expect(page.locator("#recording-list")).to_contain_text("已归档 · 未关联知识库")
     assert not first_file.exists()
     read(one)
     expect(page.locator("#transcript-body")).to_contain_text("这份文稿可以保留。")
@@ -199,6 +199,7 @@ def verify(page, url, engine):
     expect(page.locator("#sentence-view")).not_to_be_visible()
     if engine == "chromium":
         page.locator("#copy-text").click()
+        expect(page.locator("#transcript-status")).to_have_text("全文已复制")
         assert page.evaluate("navigator.clipboard.readText()") == "这份文稿可以保留。"
     page.keyboard.press("Escape")
     page.locator("#bulk-toggle").click()

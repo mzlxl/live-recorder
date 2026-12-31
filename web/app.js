@@ -265,8 +265,10 @@ function recordMetaLines(r, transcript = r, includeEnd = false) {
   return '<span class="meta-lines">' + parts.join("") + "</span>";
 }
 function recordingLabel(r) {
-  if (isTranscriptOnly(r)) return "仅保留文稿";
   const stages = r.processing;
+  if (isTranscriptOnly(r)) {
+    return stages?.knowledge ? "已归档 · " + stageStatus("knowledge", stages.knowledge) : "仅保留文稿";
+  }
   if (stages) {
     if (stages.save.status !== "completed" || stages.save.error) return stageStatus("save", stages.save);
     if (stages.transcript.status !== "completed") return stageStatus("transcript", stages.transcript);
@@ -815,7 +817,7 @@ function renderProcessing(r) {
       (state.next_auto_at ? '<small>下次自动补偿 · ' + esc(state.next_auto_at) + '</small>' : '') +
       (state.error ? '<small class="processing-error">' + esc(state.error) + '</small>' : '') +
       (state.can_retry ? action("retry-stage-" + name, retry, r.id) : '') + '</div>';
-  }).join("") + (isTranscriptOnly(r) ? '<p class="meta">录音已归档，保留文稿供查阅。</p>' : ''));
+  }).join("") + (isTranscriptOnly(r) ? '<p class="meta">音频已删除，文稿已保留。知识沉淀使用文稿，可继续处理。</p>' : ''));
 }
 async function loadProcessingHistory(r) {
   if (r.id !== Number($("#processing-history").dataset.recording)) {

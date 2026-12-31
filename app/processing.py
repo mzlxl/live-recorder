@@ -47,7 +47,8 @@ def model_stages():
 def stage_records(conn, ids, detail=False):
     placeholders = ",".join("?" for _ in ids)
     sql = f"""SELECT r.*, t.status AS transcript_status,t.error AS transcript_error,
-                     t.processed, s.status AS knowledge_status,s.error AS knowledge_error,
+                     t.processed,t.transcript_chars,
+                     s.status AS knowledge_status,s.error AS knowledge_error,
                      s.embedding_error,s.processed_groups,
                      EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=r.id) AS has_segments,
                      EXISTS(SELECT 1 FROM knowledge_segments p WHERE p.recording_id=r.id
@@ -104,7 +105,9 @@ def statuses(row, chat_enabled, embedding_enabled, now):
         knowledge_status = "unconfigured"
     else:
         knowledge_status = "queued"
-    retriable_knowledge = available and ready and row["knowledge_base_id"] and (
+    has_text = (original in ("completed", "transcript_only") and ready and row["transcript_chars"]
+                and (row["duration"] or 0) >= db.MIN_TRANSCRIPT_SECONDS)
+    retriable_knowledge = has_text and row["knowledge_base_id"] and (
         (row["knowledge_status"] == "failed" and (chat_enabled or not row["has_segments"]))
         or (embedding_enabled and row["embedding_error"]))
     states = {
@@ -119,13 +122,13 @@ def statuses(row, chat_enabled, embedding_enabled, now):
             retryable = False
             if state != "completed":
                 state, error = "skipped", ""
-        elif attempt and attempt["status"] in ("queued", "running") and not archived:
+        elif attempt and attempt["status"] in ("queued", "running") and (not archived or stage == "knowledge"):
             if stage != "save" or state not in ("stopping", "saving"):
                 state = attempt["status"]
         count = row["counts"].get(stage, 0)
-        can_retry = bool(not archived and state == "failed" and retryable)
+        can_retry = bool(state == "failed" and retryable)
         silent = stage == "save" and SILENT_AUDIO in (error or "")
-        exhausted = state == "failed" and not archived and (silent or end < floor or count >= MAX_AUTO_ATTEMPTS)
+        exhausted = state == "failed" and (silent or end < floor or count >= MAX_AUTO_ATTEMPTS)
         result[stage] = {
             "status": state, "error": error or "", "can_retry": can_retry,
             "auto_exhausted": exhausted,
@@ -186,7 +189,10 @@ def retry(rec_id, stage, base_id=None, trigger="manual", now=None):
                 conn.execute("UPDATE recordings SET transcript_seconds=0 WHERE id=?", (rec_id,))
         elif stage == "knowledge":
             if row["has_segments"]:
-                conn.execute("""UPDATE knowledge_sources SET status=CASE WHEN status='failed' THEN 'queued' ELSE status END,
+                # 重新核对文稿与索引的内容，未变的章节和向量仍可复用。
+                conn.execute("""UPDATE knowledge_sources SET
+                                ingested_processed=CASE WHEN status='failed' THEN 0 ELSE ingested_processed END,
+                                status=CASE WHEN status='failed' THEN 'queued' ELSE status END,
                                 error='',embedding_error='' WHERE recording_id=?""", (rec_id,))
     if stage == "save":
         worker.wake_save()
@@ -231,7 +237,7 @@ def nightly_retries(now=None):
     floor, ceiling = recovery_window(now)
     with db._conn() as conn:
         ids = [row[0] for row in conn.execute("""SELECT id FROM recordings WHERE end_time>=? AND end_time<?
-                                                AND status IN ('completed','failed') ORDER BY end_time""",
+                                                AND status IN ('completed','failed','transcript_only') ORDER BY end_time""",
                                              (floor, ceiling))]
     count = 0
     for rec_id in ids:
